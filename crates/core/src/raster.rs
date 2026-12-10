@@ -1,0 +1,223 @@
+//! Софтверный рендер: растеризация треугольников с текстурой, светом и туманом.
+//! Нужен, чтобы проверять картинку без телефона/OpenGL.
+
+use crate::math::V3;
+use crate::texgen::ATLAS;
+
+pub const NEAR: f32 = 0.05;
+
+pub struct Raster {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u8>, // RGB8
+    pub z: Vec<f32>,
+    pub tile_map: Vec<u8>,
+    pub depth_map: Vec<f32>,
+    /// Проход прозрачных блоков: не пишем глубину и смешиваем цвет
+    pub alpha_pass: bool,
+    pub sky: V3,
+    pub fog_near: f32,
+    pub fog_far: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Vert {
+    /// экранные координаты (пиксели) и w (расстояние)
+    x: f32,
+    y: f32,
+    w: f32,
+    uv: [f32; 2],
+    light: [f32; 3],
+}
+
+impl Raster {
+    pub fn new(w: usize, h: usize) -> Raster {
+        Raster {
+            w,
+            h,
+            px: vec![0; w * h * 3],
+            z: vec![f32::INFINITY; w * h],
+            tile_map: vec![0u8; w * h],
+            depth_map: vec![0.0f32; w * h],
+            alpha_pass: false,
+            sky: V3::new(0.53, 0.79, 0.92),
+            fog_near: 44.0,
+            fog_far: 104.0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        let s = self.sky;
+        let (r, g, b) = ((s.x * 255.0) as u8, (s.y * 255.0) as u8, (s.z * 255.0) as u8);
+        for i in 0..(self.w * self.h) {
+            self.px[i * 3] = r;
+            self.px[i * 3 + 1] = g;
+            self.px[i * 3 + 2] = b;
+            self.z[i] = f32::INFINITY;
+        }
+    }
+
+    pub fn write_ppm(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = format!("P6\n{} {}\n255\n", self.w, self.h).into_bytes();
+        out.extend_from_slice(&self.px);
+        std::fs::write(path, out)
+    }
+
+    /// Нарисовать треугольник: v — clip-space (x, y, w), uv, свет (shade, sky, emit)
+    pub fn tri(
+        &mut self,
+        v: [[f32; 3]; 3],
+        uv: [[f32; 2]; 3],
+        light: [[f32; 3]; 3],
+        tex: &[u8],
+        tint: V3,
+    ) {
+        // Клиппинг по ближней плоскости в clip-пространстве (w > NEAR)
+        let mut poly: Vec<([f32; 3], [f32; 2], [f32; 3])> = Vec::with_capacity(4);
+        for i in 0..3 {
+            let a = (v[i], uv[i], light[i]);
+            let b = (v[(i + 1) % 3], uv[(i + 1) % 3], light[(i + 1) % 3]);
+            let ina = a.0[2] > NEAR;
+            let inb = b.0[2] > NEAR;
+            if ina {
+                poly.push(a);
+            }
+            if ina != inb {
+                let t = (NEAR - a.0[2]) / (b.0[2] - a.0[2]);
+                let p = [
+                    a.0[0] + (b.0[0] - a.0[0]) * t,
+                    a.0[1] + (b.0[1] - a.0[1]) * t,
+                    NEAR,
+                ];
+                let u = [a.1[0] + (b.1[0] - a.1[0]) * t, a.1[1] + (b.1[1] - a.1[1]) * t];
+                let l = [
+                    a.2[0] + (b.2[0] - a.2[0]) * t,
+                    a.2[1] + (b.2[1] - a.2[1]) * t,
+                    a.2[2] + (b.2[2] - a.2[2]) * t,
+                ];
+                poly.push((p, u, l));
+            }
+        }
+        if poly.len() < 3 {
+            return;
+        }
+
+        let (sw, sh) = (self.w as f32, self.h as f32);
+        let to_screen = move |p: &[f32; 3]| -> (f32, f32, f32) {
+            let inv = 1.0 / p[2];
+            let sx = (p[0] * inv * 0.5 + 0.5) * sw;
+            let sy = (1.0 - (p[1] * inv * 0.5 + 0.5)) * sh;
+            (sx, sy, p[2])
+        };
+
+        for k in 1..(poly.len() - 1) {
+            let a = poly[0];
+            let b = poly[k];
+            let c = poly[k + 1];
+            let (ax, ay, aw) = to_screen(&a.0);
+            let (bx, by, bw) = to_screen(&b.0);
+            let (cx, cy, cw) = to_screen(&c.0);
+            self.raster(
+                (ax, ay, aw, a.1, a.2),
+                (bx, by, bw, b.1, b.2),
+                (cx, cy, cw, c.1, c.2),
+                tex,
+                tint,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn raster(
+        &mut self,
+        a: (f32, f32, f32, [f32; 2], [f32; 3]),
+        b: (f32, f32, f32, [f32; 2], [f32; 3]),
+        c: (f32, f32, f32, [f32; 2], [f32; 3]),
+        tex: &[u8],
+        tint: V3,
+    ) {
+        let minx = a.0.min(b.0).min(c.0).floor().max(0.0) as usize;
+        let maxx = (a.0.max(b.0).max(c.0).ceil() as i64).clamp(0, self.w as i64 - 1) as usize;
+        let miny = a.1.min(b.1).min(c.1).floor().max(0.0) as usize;
+        let maxy = (a.1.max(b.1).max(c.1).ceil() as i64).clamp(0, self.h as i64 - 1) as usize;
+        if minx > maxx || miny > maxy {
+            return;
+        }
+
+        let denom = (b.1 - c.1) * (a.0 - c.0) + (c.0 - b.0) * (a.1 - c.1);
+        if denom.abs() < 1e-8 {
+            return;
+        }
+        let inv_den = 1.0 / denom;
+
+        // Обратные w для перспективно-корректной интерполяции
+        let ia = 1.0 / a.2;
+        let ib = 1.0 / b.2;
+        let ic = 1.0 / c.2;
+
+        let mut any = false;
+        for y in miny..=maxy {
+            let py = y as f32 + 0.5;
+            for x in minx..=maxx {
+                let px = x as f32 + 0.5;
+                let w0 = ((b.1 - c.1) * (px - c.0) + (c.0 - b.0) * (py - c.1)) * inv_den;
+                let w1 = ((c.1 - a.1) * (px - c.0) + (a.0 - c.0) * (py - c.1)) * inv_den;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -0.0001 || w1 < -0.0001 || w2 < -0.0001 {
+                    continue;
+                }
+                let iw = w0 * ia + w1 * ib + w2 * ic;
+                if iw <= 0.0 {
+                    continue;
+                }
+                let depth = 1.0 / iw;
+                let idx = y * self.w + x;
+                if !self.alpha_pass && depth >= self.z[idx] {
+                    continue;
+                }
+
+                let u = (w0 * a.3[0] * ia + w1 * b.3[0] * ib + w2 * c.3[0] * ic) * depth;
+                let vv = (w0 * a.3[1] * ia + w1 * b.3[1] * ib + w2 * c.3[1] * ic) * depth;
+                let sh = (w0 * a.4[0] * ia + w1 * b.4[0] * ib + w2 * c.4[0] * ic) * depth;
+                let sk = (w0 * a.4[1] * ia + w1 * b.4[1] * ib + w2 * c.4[1] * ic) * depth;
+                let em = (w0 * a.4[2] * ia + w1 * b.4[2] * ib + w2 * c.4[2] * ic) * depth;
+
+                let tx = ((u * ATLAS as f32) as usize).min(ATLAS - 1);
+                let ty = ((vv * ATLAS as f32) as usize).min(ATLAS - 1);
+                self.tile_map[idx] = ((ty / 32) * 8 + (tx / 32)) as u8;
+                self.depth_map[idx] = depth;
+                let ti = (ty * ATLAS + tx) * 4;
+                let alpha = tex[ti + 3] as f32 / 255.0;
+                if alpha < 0.04 {
+                    continue;
+                }
+
+                let light_k = sh * sk;
+                let src_a = if self.alpha_pass { alpha * 0.75 } else { 1.0 };
+                let mut r = tex[ti] as f32 / 255.0 * tint.x * light_k + em;
+                let mut g = tex[ti + 1] as f32 / 255.0 * tint.y * light_k + em;
+                let mut bl = tex[ti + 2] as f32 / 255.0 * tint.z * light_k + em;
+
+                let fog = ((depth - self.fog_near) / (self.fog_far - self.fog_near)).clamp(0.0, 1.0);
+                r += (self.sky.x - r) * fog;
+                g += (self.sky.y - g) * fog;
+                bl += (self.sky.z - bl) * fog;
+
+                if !self.alpha_pass {
+                    self.z[idx] = depth;
+                }
+                let o = idx * 3;
+                let (cr, cg, cb) = (self.px[o] as f32 / 255.0, self.px[o + 1] as f32 / 255.0, self.px[o + 2] as f32 / 255.0);
+                self.px[o] = ((cr + (r.clamp(0.0, 1.0) - cr) * src_a) * 255.0) as u8;
+                self.px[o + 1] = ((cg + (g.clamp(0.0, 1.0) - cg) * src_a) * 255.0) as u8;
+                self.px[o + 2] = ((cb + (bl.clamp(0.0, 1.0) - cb) * src_a) * 255.0) as u8;
+                any = true;
+            }
+        }
+        let _ = any;
+    }
+}
+
+
+
+

@@ -1,0 +1,27 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+*.d
+
+# Сборка Android (генерируется скриптами)
+/build/
+/dex/
+*.apk
+*.idsig
+*.aab
+
+# Ключи подписи — никогда не коммитим
+*.keystore
+*.jks
+*.p12
+
+# Сырые дампы текстур (в репозитории остаются только .png)
+*.ppm
+
+# ОС / редакторы
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

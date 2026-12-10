@@ -1,0 +1,11 @@
+[package]
+name = "rustcraft-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rustcraft-tools"
+path = "src/main.rs"
+
+[dependencies]
+rustcraft-core = { path = "../core" }

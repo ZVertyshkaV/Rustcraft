@@ -1,0 +1,13 @@
+[package]
+name = "rustcraft-android"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "rustcraft_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+rustcraft-core = { path = "../core" }
+
