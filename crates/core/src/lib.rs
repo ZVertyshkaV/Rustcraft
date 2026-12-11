@@ -44,6 +44,8 @@ pub struct Game {
     pub place_held: f32,
     pub joy: [f32; 2],
     pub fps: f32,
+    /// Сколько событий ввода пришло (для отладки на экране)
+    pub touch_events: u32,
     pub message: String,
     pub message_t: f32,
     pub spawn: [f32; 3],
@@ -74,12 +76,13 @@ impl Game {
             hotbar,
             ui: Ui::new(1280.0, 720.0),
             atlas,
-            paused: true,
+            paused: false,
             jump_held: false,
             dig_held: 0.0,
             place_held: 0.0,
             joy: [0.0, 0.0],
             fps: 60.0,
+            touch_events: 0,
             message: String::new(),
             message_t: 0.0,
             spawn,
@@ -206,14 +209,13 @@ impl Game {
         if self.message_t > 0.0 {
             self.message_t -= dt;
         }
+        if self.paused {
+            return;
+        }
         // Полный цикл суток — 10 минут
         self.time += dt / 600.0;
         if self.time > 1.0 {
             self.time -= 1.0;
-        }
-
-        if self.paused {
-            return;
         }
 
         let wish = [self.joy[0], self.joy[1]];

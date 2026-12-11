@@ -25,3 +25,10 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# Конфиг сборки под конкретное устройство (linker, пути к NDK на телефоне)
+/.cargo/
+
+# Мусор упаковщика
+__pycache__/
+android/.verify-*

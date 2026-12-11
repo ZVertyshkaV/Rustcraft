@@ -1,43 +1,109 @@
 # RustCraft
 
-Воксельная игра в духе Minecraft, написанная на чистом Rust без внешних зависимостей
-(только `std` + FFI). Один и тот же игровой код работает на десктопе и на Android.
+[![build](https://github.com/ZVertyshkaV/rustcraft/actions/workflows/build.yml/badge.svg)](https://github.com/ZVertyshkaV/rustcraft/actions/workflows/build.yml)
+![platform](https://img.shields.io/badge/platform-Android%20arm64%20%7C%20Linux-3ddc84)
+![rust](https://img.shields.io/badge/Rust-std%20only-dea584)
+
+Воксельная игра в духе Minecraft на чистом Rust: без внешних крейтов, без Gradle
+и без Java-кода в игре — только `std`, FFI и GLES2.
 
 ![Скриншот](screen.png)
 
-## Что внутри
+## Скачать
 
-- `crates/core` — движок: мир, блоки, игрок, рейкаст, растеризация, генерация текстур, HUD, сохранения.
-- `crates/android` — `NativeActivity` через FFI: EGL/GLES2, игровой цикл, ввод с сенсора.
-- `crates/desktop` — утилита `rustcraft-tools` для сборки ассетов и отладки на ПК.
-- `android/` — скрипты сборки APK (`aapt2`, `d8`, `apksigner`) без Gradle.
+- **Готовый APK** — [Releases](https://github.com/ZVertyshkaV/rustcraft/releases/latest)
+- **Свежая сборка из main** — вкладка [Actions](https://github.com/ZVertyshkaV/rustcraft/actions):
+  артефакт `RustCraft-apk` в последнем успешном запуске.
 
-## Возможности
+APK подписан самодельным ключом из `android/signing-key.pem`. Если ставите сборку
+поверх другой подписи — сначала удалите старую версию.
 
-- Процедурная генерация ландшафта, пещеры, деревья, вода.
-- День/ночь, туман, освещение по граням, прозрачность воды.
+Требования: Android 7.0+ (API 24), arm64.
+
+## Что уже есть
+
+- Главное меню: `PLAY`, `NEW WORLD`, `EXIT`, фоном — живой мир.
+- Процедурная генерация: холмы, пещеры, деревья, вода, руды.
+- День и ночь, туман, освещение по граням, прозрачная вода.
 - Творческий режим, полёт, хотбар на 12 слотов.
-- Сохранение мира в `world.rcw` (бинарный формат).
-- Атлас текстур генерируется в рантайме.
+- Сенсорное управление: виртуальный стик, обзор свайпом, кнопки ломать/ставить.
+- Сохранение мира в `world.rcw` (свой бинарный формат).
+- Атлас текстур 256×256 генерируется в рантайме — в APK нет картинок.
+
+## Управление
+
+| Где | Что делает |
+| --- | --- |
+| Левый нижний угол | виртуальный стик — ходьба |
+| Правая половина | свайп — обзор |
+| Тап по блоку | ломать / ставить |
+| Кнопки HUD | прыжок, полёт, режим, слоты |
+
+## Как это устроено
+
+```
+crates/core      движок: мир, блоки, игрок, рейкаст, мешер, HUD, шейдерный текст
+crates/android   NativeActivity через FFI: EGL/GLES2, поток рендера, очередь ввода
+crates/desktop   утилита rustcraft-tools: сборка ассетов и отладка на ПК
+android/         упаковщик APK на Python (zip + подпись по схеме v2, без SDK)
+```
+
+Особенности, из-за которых проект непохож на обычный Android-проект:
+
+- **Нет Gradle и Android Studio.** `android/pack.py` сам собирает zip, правит
+  `versionName`/`versionCode` в бинарном манифесте и подписывает APK схемой v2
+  (RSA-2048 через `openssl`), а потом проверяет свою же подпись.
+- **Java-часть фиксирована.** `MainActivity` — тонкая обёртка над
+  `android.app.NativeActivity`: грузит библиотеку и прячет системный UI. Её
+  `classes.dex` лежит в `android/base/` и не пересобирается.
+- **Весь рендер в отдельном потоке.** EGL-контекст живёт в потоке рендера,
+  Java-колбэки только ставят флаги, поэтому сворачивание и разворачивание не
+  роняют приложение.
 
 ## Сборка
 
-Десктоп (инструменты и отладка):
+### GitHub Actions
+
+Каждый push в `main` собирает APK (артефакт `RustCraft-apk`), а тег `v*`
+дополнительно создаёт релиз с вложенным APK:
+
+```sh
+git tag v2.0 && git push origin v2.0
+```
+
+### Локально (Linux, macOS)
+
+Нужны Rust и Android NDK (r26):
+
+```sh
+rustup target add aarch64-linux-android
+export NDK=$HOME/android-ndk-r26d
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+cargo build --release -p rustcraft-android --target aarch64-linux-android
+RUSTCRAFT_DIST=none python3 android/pack.py
+```
+
+APK появится в `build/RustCraft.apk`.
+
+### На самом телефоне (Alpine/proot, без NDK)
+
+Собирается тем же `cargo` с `ld.lld` и заглушками системных библиотек —
+конфиг лежит в `.cargo/config.toml` (в репозиторий не входит, он под конкретное
+устройство):
+
+```sh
+cargo build --release -p rustcraft-android --target aarch64-linux-android
+python3 android/pack.py          # положит APK в Downloads/QwenDownloads
+```
+
+### Десктоп
 
 ```sh
 cargo run -p rustcraft-desktop
 ```
 
-Android APK (Windows, нужен JDK + Android SDK build-tools):
+## Версия
 
-```powershell
-powershell -ExecutionPolicy Bypass -File android\build.ps1
-```
-
-Готовый подписанный APK появится в `build\RustCraft.apk`.
-
-## Управление
-
-- Левая половина экрана — виртуальный стик для движения.
-- Свайп справа — обзор.
-- Тап по блокам — ломать/ставить, кнопки HUD — режимы.
+Текущая сборка — **2.0**. Номер версии задаётся в двух местах:
+`android/pack.py` (`VERSION_NAME`, `VERSION_CODE`) и `VERSION` в
+`crates/android/src/lib.rs` (показывается в меню).

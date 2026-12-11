@@ -17,22 +17,25 @@ pub type AInputQueue = c_void;
 pub type ALooper = c_void;
 pub type AAssetManager = c_void;
 
+/// Порядок полей обязан совпадать с `android/native_activity.h` из NDK.
 #[repr(C)]
 pub struct ANativeActivityCallbacks {
-    pub onInputQueueCreated: unsafe extern "C" fn(a: *mut ANativeActivity, q: *mut AInputQueue),
-    pub onInputQueueDestroyed: unsafe extern "C" fn(a: *mut ANativeActivity, q: *mut AInputQueue),
-    pub onContentRectChanged: unsafe extern "C" fn(a: *mut ANativeActivity, r: *const c_void),
-    pub onConfigurationChanged: unsafe extern "C" fn(a: *mut ANativeActivity, b: *const c_void),
-    pub onLowMemory: unsafe extern "C" fn(a: *mut ANativeActivity),
+    pub onStart: unsafe extern "C" fn(a: *mut ANativeActivity),
+    pub onResume: unsafe extern "C" fn(a: *mut ANativeActivity),
+    pub onSaveInstanceState: unsafe extern "C" fn(a: *mut ANativeActivity, out: *mut usize),
+    pub onPause: unsafe extern "C" fn(a: *mut ANativeActivity),
+    pub onStop: unsafe extern "C" fn(a: *mut ANativeActivity),
+    pub onDestroy: unsafe extern "C" fn(a: *mut ANativeActivity),
     pub onWindowFocusChanged: unsafe extern "C" fn(a: *mut ANativeActivity, f: c_int),
     pub onNativeWindowCreated: unsafe extern "C" fn(a: *mut ANativeActivity, w: ANativeWindowPtr),
     pub onNativeWindowResized: unsafe extern "C" fn(a: *mut ANativeActivity, w: ANativeWindowPtr),
     pub onNativeWindowRedrawNeeded: unsafe extern "C" fn(a: *mut ANativeActivity, w: ANativeWindowPtr),
     pub onNativeWindowDestroyed: unsafe extern "C" fn(a: *mut ANativeActivity, w: ANativeWindowPtr),
-    pub onActivityStateChanged: unsafe extern "C" fn(a: *mut ANativeActivity),
-    pub onWindowDestroyed: unsafe extern "C" fn(a: *mut ANativeActivity),
-    pub onDestroy: unsafe extern "C" fn(a: *mut ANativeActivity),
-    pub onPrepare: unsafe extern "C" fn(a: *mut ANativeActivity),
+    pub onInputQueueCreated: unsafe extern "C" fn(a: *mut ANativeActivity, q: *mut AInputQueue),
+    pub onInputQueueDestroyed: unsafe extern "C" fn(a: *mut ANativeActivity, q: *mut AInputQueue),
+    pub onContentRectChanged: unsafe extern "C" fn(a: *mut ANativeActivity, r: *const c_void),
+    pub onConfigurationChanged: unsafe extern "C" fn(a: *mut ANativeActivity),
+    pub onLowMemory: unsafe extern "C" fn(a: *mut ANativeActivity),
 }
 
 /// Точное соответствие `struct ANativeActivity` из NDK.
@@ -71,17 +74,21 @@ pub fn action_pointer_index(action: i32) -> usize {
 
 #[link(name = "android")]
 extern "C" {
+    pub fn ANativeActivity_finish(activity: *mut ANativeActivity);
+    pub fn ANativeWindow_acquire(w: ANativeWindowPtr);
+    pub fn ANativeWindow_release(w: ANativeWindowPtr);
     pub fn ANativeWindow_getWidth(w: ANativeWindowPtr) -> c_int;
     pub fn ANativeWindow_getHeight(w: ANativeWindowPtr) -> c_int;
     pub fn AInputQueue_attachLooper(
         q: *mut AInputQueue,
         looper: *mut ALooper,
         ident: c_int,
-        cb: Option<unsafe extern "C" fn(ident: c_int, events: c_int, data: *mut c_void)>,
+        cb: Option<unsafe extern "C" fn(fd: c_int, events: c_int, data: *mut c_void) -> c_int>,
         data: *mut c_void,
     );
     pub fn AInputQueue_detachLooper(q: *mut AInputQueue);
     pub fn AInputQueue_getEvent(q: *mut AInputQueue, ev: *mut *mut AInputEvent) -> c_int;
+    pub fn AInputQueue_hasEvents(q: *mut AInputQueue) -> c_int;
     pub fn AInputQueue_preDispatchEvent(q: *mut AInputQueue, ev: *mut AInputEvent) -> c_int;
     pub fn AInputQueue_finishEvent(q: *mut AInputQueue, ev: *mut AInputEvent, handled: c_int);
     pub fn AInputEvent_getType(ev: *const AInputEvent) -> i32;
@@ -157,6 +164,8 @@ extern "C" {
     pub fn eglDestroySurface(dpy: EGLDisplay, surf: EGLSurface) -> u32;
     pub fn eglDestroyContext(dpy: EGLDisplay, ctx: EGLContext) -> u32;
     pub fn eglTerminate(dpy: EGLDisplay) -> u32;
+    pub fn eglGetError() -> i32;
+    pub fn eglSwapInterval(dpy: EGLDisplay, interval: i32) -> u32;
 }
 
 // ---------- GLES2 ----------

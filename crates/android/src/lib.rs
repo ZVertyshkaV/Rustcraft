@@ -4,18 +4,29 @@ mod ffi;
 
 use ffi::*;
 use rustcraft_core::blocks;
-use rustcraft_core::hud::Ui;
+use rustcraft_core::hud::{self, Ui};
 use rustcraft_core::texgen;
 use rustcraft_core::Game;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::Mutex;
+use std::time::Instant;
 
 const SAVE_NAME: &str = "world.rcw";
+const LOG_NAME: &str = "rustcraft.log";
+/// Версия сборки — должна совпадать с VERSION_NAME в android/pack.py
+const VERSION: &str = "2.0";
+/// Сколько ждать событий ввода или следующего кадра, мс (≈60 fps).
+const FRAME_WAIT_MS: i32 = 12;
+/// Идентификатор очереди ввода в looper (как LOOPER_ID_INPUT в app_glue)
+const LOOPER_ID_INPUT: c_int = 1;
 
 struct App {
     game: Game,
     save_path: String,
     window: ANativeWindowPtr,
+    window_held: bool,
+    /// Окно, которое надо отпустить в потоке рендера (после освобождения EGL)
+    pending_release: ANativeWindowPtr,
     display: EGLDisplay,
     surface: EGLSurface,
     context: EGLContext,
@@ -29,6 +40,7 @@ struct App {
     u_ui_ortho: i32,
     u_ui_tex: i32,
     u_ui_col: i32,
+    u_ui_use_tex: i32,
     a_pos: i32,
     a_uv: i32,
     a_light: i32,
@@ -36,18 +48,75 @@ struct App {
     ua_uv: i32,
     ready: bool,
     tried_init: bool,
-    last: std::time::Instant,
+    /// Главное меню: мир не обновляется, рисуется меню
+    in_menu: bool,
+    /// Сколько событий ввода пришло (для диагностики и меню)
+    touches: u32,
+    /// Просьба освободить GL — выполняет поток рендера
+    teardown_request: bool,
+    /// Просьба закрыть приложение
+    quit_request: bool,
+    last: Instant,
     // ввод
     look: Option<(i32, f32, f32)>,
     joy: Option<i32>,
     joy_center: (f32, f32),
     joy_radius: f32,
-    tilted: bool,
+    // статистика
+    frames: u64,
+    fps_t: Instant,
 }
 
 unsafe impl Send for App {}
 
 static APP: Mutex<Option<Box<App>>> = Mutex::new(None);
+/// Указатель на ANativeActivity — нужен, чтобы закрыть приложение из меню
+static ACTIVITY: Mutex<usize> = Mutex::new(0);
+
+// ---------- Логи (в logcat и в файл рядом с приложением) ----------
+
+static LOG_PATH: Mutex<Option<String>> = Mutex::new(None);
+
+fn log_init(paths: Vec<String>) {
+    for path in paths {
+        if path.is_empty() {
+            continue;
+        }
+        if std::fs::write(&path, b"RustCraft log\n").is_ok() {
+            if let Ok(mut g) = LOG_PATH.lock() {
+                *g = Some(path);
+            }
+            return;
+        }
+        // папки может не быть — пробуем создать
+        if let Some(dir) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+            if std::fs::write(&path, b"RustCraft log\n").is_ok() {
+                if let Ok(mut g) = LOG_PATH.lock() {
+                    *g = Some(path);
+                }
+                return;
+            }
+        }
+    }
+}
+
+fn logf(msg: &str) {
+    log_msg(LOG_INFO, msg);
+    let path = match LOG_PATH.lock() {
+        Ok(g) => g.clone(),
+        Err(_) => None,
+    };
+    let Some(path) = path else { return };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = writeln!(f, "[{t}] {msg}");
+    }
+}
 
 fn cstr(p: *const c_char) -> String {
     if p.is_null() {
@@ -58,7 +127,7 @@ fn cstr(p: *const c_char) -> String {
 
 fn gl_msg(prefix: &str, buf: &[c_char]) {
     let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
-    log_msg(LOG_ERROR, &format!("{prefix}: {s}"));
+    logf(&format!("{prefix}: {s}"));
 }
 
 fn compile(ty: u32, src: &str) -> u32 {
@@ -151,24 +220,37 @@ precision mediump float;
 varying vec2 vUV;
 uniform sampler2D uTex;
 uniform vec4 uColor;
+uniform float uUseTex;
 void main() {
-    gl_FragColor = uColor;
+    vec4 c = uColor;
+    if (uUseTex > 0.5) {
+        c = texture2D(uTex, vUV) * uColor;
+        if (c.a < 0.02) discard;
+    }
+    gl_FragColor = c;
 }
 "#;
 
 impl App {
+    /// Полная инициализация EGL/GL. Вызывается из потока рендера.
     fn init_gl(&mut self) {
-        log_msg(LOG_INFO, "init_gl: старт");
+        self.tried_init = true;
+        logf("init_gl: старт");
         unsafe {
             let dpy = eglGetDisplay(std::ptr::null_mut());
-            log_msg(LOG_INFO, "init_gl: eglGetDisplay");
+            if dpy.is_null() {
+                logf("init_gl: eglGetDisplay вернул null");
+                return;
+            }
             let mut ma = 0;
             let mut mi = 0;
             if eglInitialize(dpy, &mut ma, &mut mi) == 0 {
-                log_msg(LOG_ERROR, "eglInitialize failed");
+                logf(&format!("init_gl: eglInitialize failed 0x{:x}", eglGetError()));
                 return;
             }
-            let attrs = [
+            logf(&format!("init_gl: EGL {ma}.{mi}"));
+
+            let mut attrs = vec![
                 EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
                 EGL_DEPTH_SIZE, 16, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                 EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE,
@@ -177,25 +259,35 @@ impl App {
             let mut n = 0;
             eglChooseConfig(dpy, attrs.as_ptr(), &mut cfg, 1, &mut n);
             if n == 0 {
-                log_msg(LOG_ERROR, "eglChooseConfig failed");
+                // Второй заход без альфы и без глубины 16 — на всякий случай
+                attrs = vec![
+                    EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+                    EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                    EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE,
+                ];
+                eglChooseConfig(dpy, attrs.as_ptr(), &mut cfg, 1, &mut n);
+            }
+            if n == 0 {
+                logf(&format!("init_gl: eglChooseConfig failed 0x{:x}", eglGetError()));
                 return;
             }
-            log_msg(LOG_INFO, &format!("init_gl: окно {:?}", self.window));
+
             let surf = eglCreateWindowSurface(dpy, cfg, self.window, std::ptr::null());
             if surf.is_null() {
-                log_msg(LOG_ERROR, "eglCreateWindowSurface failed");
+                logf(&format!("init_gl: eglCreateWindowSurface failed 0x{:x}", eglGetError()));
                 return;
             }
             let ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
             let ctx = eglCreateContext(dpy, cfg, std::ptr::null_mut(), ctx_attrs.as_ptr());
             if ctx.is_null() {
-                log_msg(LOG_ERROR, "eglCreateContext failed");
+                logf(&format!("init_gl: eglCreateContext failed 0x{:x}", eglGetError()));
                 return;
             }
             if eglMakeCurrent(dpy, surf, surf, ctx) == 0 {
-                log_msg(LOG_ERROR, "eglMakeCurrent failed");
+                logf(&format!("init_gl: eglMakeCurrent failed 0x{:x}", eglGetError()));
                 return;
             }
+            eglSwapInterval(dpy, 1);
             self.display = dpy;
             self.surface = surf;
             self.context = ctx;
@@ -227,35 +319,77 @@ impl App {
             glGenBuffers(1, &mut vbo);
             self.ui_vbo = vbo;
 
-            let u = |name: &str| -> i32 {
+            let loc = |prog: u32, name: &str| -> i32 {
                 let c = std::ffi::CString::new(name).unwrap();
-                glGetUniformLocation(self.prog_world, c.as_ptr())
+                glGetUniformLocation(prog, c.as_ptr())
             };
-            let uu = |name: &str| -> i32 {
+            let attr = |prog: u32, name: &str| -> i32 {
                 let c = std::ffi::CString::new(name).unwrap();
-                glGetUniformLocation(self.prog_ui, c.as_ptr())
+                glGetAttribLocation(prog, c.as_ptr())
             };
-            let a = |name: &str| -> i32 {
-                let c = std::ffi::CString::new(name).unwrap();
-                glGetAttribLocation(self.prog_world, c.as_ptr())
-            };
-            let aa = |name: &str| -> i32 {
-                let c = std::ffi::CString::new(name).unwrap();
-                glGetAttribLocation(self.prog_ui, c.as_ptr())
-            };
-            self.u_mvp = u("uMVP");
-            self.u_skycol = u("uSkyCol");
-            self.u_daylight = u("uDaylight");
-            self.u_ui_ortho = uu("uOrtho");
-            self.u_ui_tex = uu("uTex");
-            self.u_ui_col = uu("uColor");
-            self.a_pos = a("aPos");
-            self.a_uv = a("aUV");
-            self.a_light = a("aLight");
-            self.ua_pos = aa("aPos");
-            self.ua_uv = aa("aUV");
+            self.u_mvp = loc(self.prog_world, "uMVP");
+            self.u_skycol = loc(self.prog_world, "uSkyCol");
+            self.u_daylight = loc(self.prog_world, "uDaylight");
+            self.u_ui_ortho = loc(self.prog_ui, "uOrtho");
+            self.u_ui_tex = loc(self.prog_ui, "uTex");
+            self.u_ui_col = loc(self.prog_ui, "uColor");
+            self.u_ui_use_tex = loc(self.prog_ui, "uUseTex");
+            self.a_pos = attr(self.prog_world, "aPos");
+            self.a_uv = attr(self.prog_world, "aUV");
+            self.a_light = attr(self.prog_world, "aLight");
+            self.ua_pos = attr(self.prog_ui, "aPos");
+            self.ua_uv = attr(self.prog_ui, "aUV");
+            if self.prog_world == 0 || self.prog_ui == 0 {
+                logf("init_gl: программа не собралась");
+                return;
+            }
+            if self.a_pos < 0 || self.a_uv < 0 || self.a_light < 0 {
+                logf("init_gl: атрибуты мира не найдены");
+            }
             self.ready = true;
-            log_msg(LOG_INFO, "GL инициализирован");
+            logf(&format!(
+                "GL готов: текстур {}x{}, glError 0x{:x}",
+                texgen::ATLAS,
+                texgen::ATLAS,
+                glGetError()
+            ));
+        }
+    }
+
+    /// Освободить EGL (при уничтожении окна). VBO становятся невалидными.
+    fn teardown_gl(&mut self) {
+        self.ready = false;
+        unsafe {
+            if !self.display.is_null() {
+                eglMakeCurrent(
+                    self.display,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                if !self.surface.is_null() {
+                    eglDestroySurface(self.display, self.surface);
+                }
+                if !self.context.is_null() {
+                    eglDestroyContext(self.display, self.context);
+                }
+                eglTerminate(self.display);
+            }
+        }
+        self.display = std::ptr::null_mut();
+        self.surface = std::ptr::null_mut();
+        self.context = std::ptr::null_mut();
+        self.prog_world = 0;
+        self.prog_ui = 0;
+        self.tex = 0;
+        self.ui_vbo = 0;
+        // Меши надо будет залить заново
+        for (_, c) in self.game.world.chunks.iter_mut() {
+            c.opaque_vbo = 0;
+            c.opaque_count = 0;
+            c.alpha_vbo = 0;
+            c.alpha_count = 0;
+            c.dirty = true;
         }
     }
 
@@ -308,10 +442,10 @@ impl App {
         unsafe {
             let w = ANativeWindow_getWidth(self.window) as f32;
             let h = ANativeWindow_getHeight(self.window) as f32;
-            if w < 2.0 || h < 2.0 || !self.ready {
+            if w < 2.0 || h < 2.0 {
                 return;
             }
-            if (w - self.game.screen_w).abs() > 1.0 || (h - self.game.screen_h).abs() > 1.0 {
+            if (w - self.game.screen_w).abs() > 0.5 || (h - self.game.screen_h).abs() > 0.5 {
                 self.game.set_size(w, h);
             }
 
@@ -331,9 +465,8 @@ impl App {
             glUniform1f(self.u_daylight, self.game.ambient());
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, self.tex);
-            let c = std::ffi::CString::new("uTex").unwrap();
-            let loc = glGetUniformLocation(self.prog_world, c.as_ptr());
-            glUniform1i(loc, 0);
+            let ctex = std::ffi::CString::new("uTex").unwrap();
+            glUniform1i(glGetUniformLocation(self.prog_world, ctex.as_ptr()), 0);
 
             if self.a_pos >= 0 {
                 glEnableVertexAttribArray(self.a_pos as u32);
@@ -394,11 +527,19 @@ impl App {
             glDepthMask(1);
             glDisable(GL_BLEND);
             glDisable(GL_DEPTH_TEST);
+            glDisable(GL_CULL_FACE);
 
-            // HUD
+            // ---------- HUD / меню ----------
             let mut ui = Ui::new(w, h);
-            let mut verts: Vec<f32> = Vec::with_capacity(8192);
-            build_ui(&self.game, &mut ui, &mut verts);
+            if self.in_menu {
+                build_menu(&mut ui, self.touches);
+            } else {
+                build_ui(&self.game, self.joy_center, self.joy.is_some(), &mut ui);
+            }
+            if ui.verts.is_empty() {
+                eglSwapBuffers(self.display, self.surface);
+                return;
+            }
             glUseProgram(self.prog_ui);
             let ortho = [
                 2.0 / w, 0.0, 0.0, 0.0,
@@ -422,8 +563,8 @@ impl App {
             glBindBuffer(GL_ARRAY_BUFFER, self.ui_vbo);
             glBufferData(
                 GL_ARRAY_BUFFER,
-                (verts.len() * 4) as isize,
-                verts.as_ptr() as *const c_void,
+                (ui.verts.len() * 4) as isize,
+                ui.verts.as_ptr() as *const c_void,
                 GL_DYNAMIC_DRAW,
             );
             let stride = (8 * 4) as i32;
@@ -436,15 +577,19 @@ impl App {
                 stride,
                 (2 * 4) as *const c_void,
             );
-            let mut i = 0usize;
-            while i + 48 <= verts.len() {
-                let col = &verts[i + 4..i + 8];
-                glUniform4f(self.u_ui_col, col[0], col[1], col[2], col[3]);
-                glDrawArrays(GL_TRIANGLES, (i / 8) as i32, 6);
-                i += 48;
+            // Каждый батч — один вызов: свой цвет и режим текстуры.
+            // Раньше вершины резались по 6 штук, и круги/треугольники
+            // перемешивались с прямоугольниками — отсюда диагональные артефакты.
+            for b in &ui.batches {
+                glUniform4f(self.u_ui_col, b.col[0], b.col[1], b.col[2], b.col[3]);
+                glUniform1f(self.u_ui_use_tex, if b.tex { 1.0 } else { 0.0 });
+                glDrawArrays(GL_TRIANGLES, b.start, b.count);
             }
             glDisable(GL_BLEND);
-            eglSwapBuffers(self.display, self.surface);
+
+            if eglSwapBuffers(self.display, self.surface) == 0 {
+                logf(&format!("swapBuffers failed 0x{:x}", eglGetError()));
+            }
         }
     }
 
@@ -452,10 +597,10 @@ impl App {
         if self.window.is_null() || !self.ready {
             return;
         }
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
-        if !self.game.paused {
+        if !self.in_menu {
             self.game.update(dt);
         }
         for _ in 0..6 {
@@ -463,70 +608,127 @@ impl App {
         }
         self.upload_dirty();
         self.render();
+        if self.touches == 0 && self.frames < 3 {
+            logf(&format!("кадр {} отрисован", self.frames + 1));
+        }
+
+        self.frames += 1;
+        let el = self.fps_t.elapsed().as_secs_f32();
+        if el >= 5.0 {
+            self.game.fps = self.frames as f32 / el;
+            logf(&format!(
+                "fps {:.1} (кадров {}), чанков {}, поз {:.1},{:.1},{:.1}, джойстик {:.1},{:.1}",
+                self.game.fps,
+                self.frames,
+                self.game.world.chunks.len(),
+                self.game.player.pos.x,
+                self.game.player.pos.y,
+                self.game.player.pos.z,
+                self.game.joy[0],
+                self.game.joy[1],
+            ));
+            self.frames = 0;
+            self.fps_t = now;
+        }
+    }
+
+    fn save(&self) {
+        match std::fs::write(&self.save_path, self.game.save_data()) {
+            Ok(()) => logf("мир сохранён"),
+            Err(e) => logf(&format!("ошибка сохранения: {e}")),
+        }
     }
 
     fn on_touch(&mut self, action: i32, pointers: &[(i32, f32, f32)]) {
         let (w, h) = (self.game.screen_w, self.game.screen_h);
-        if w < 2.0 {
+        if w < 2.0 || h < 2.0 {
             return;
         }
+        self.touches = self.touches.wrapping_add(1);
+        self.game.touch_events = self.touches;
+
+        // ---------- Главное меню ----------
+        if self.in_menu {
+            if action == ACTION_DOWN {
+                let Some(&(id, x, y)) = pointers.first() else { return };
+                self.look = Some((id, x, y));
+                let buttons = menu_buttons(w, h);
+                for (i, (bx, by, bw, bh)) in buttons.iter().enumerate() {
+                    if x > *bx && x < *bx + bw && y > *by && y < *by + bh {
+                        logf(&format!("меню: нажата кнопка {i}"));
+                        match i {
+                            0 => self.enter_game(),
+                            1 => self.new_world(),
+                            _ => self.quit(),
+                        }
+                        return;
+                    }
+                }
+            } else if action == ACTION_UP || action == ACTION_CANCEL {
+                self.look = None;
+            }
+            return;
+        }
+
+        let buttons = hud::action_buttons(w, h);
         match action {
             ACTION_DOWN => {
                 let Some(&(id, x, y)) = pointers.first() else { return };
                 if self.game.paused {
-                    let s = self.game.ui.scale;
-                    let pw = 380.0 * s;
-                    let ph = 130.0 * s;
-                    let px = w * 0.5 - pw * 0.5;
-                    let py = h * 0.5 - ph * 0.5;
-                    if x > px && x < px + pw && y > py && y < py + ph {
-                        self.game.paused = false;
-                    }
+                    // Любой тап по экрану возобновляет игру
+                    self.game.paused = false;
+                    self.last = Instant::now();
+                    self.save();
+                    logf("пауза снята тапом");
                     return;
                 }
-                let s = self.game.ui.scale;
-                let (bw, bh) = (86.0 * s, 86.0 * s);
-                let bx = w - bw - 22.0 * s;
-                for i in 0..4usize {
-                    let by = h * 0.42 - i as f32 * (bh + 16.0 * s);
-                    if x > bx && x < bx + bw && y > by && y < by + bh {
+                for (i, (bx, by, bs)) in buttons.iter().enumerate() {
+                    if x > *bx - 6.0 && x < *bx + bs + 6.0 && y > *by - 6.0 && y < *by + bs + 6.0 {
+                        logf(&format!("кнопка {i} ({x:.0},{y:.0})"));
                         match i {
                             0 => self.game.press_dig(),
                             1 => self.game.press_place(),
                             2 => self.game.jump_held = true,
                             _ => {
                                 self.game.paused = true;
-                                let _ = std::fs::write(&self.save_path, self.game.save_data());
+                                self.game.joy = [0.0, 0.0];
+                                self.joy = None;
+                                self.save();
                             }
                         }
                         return;
                     }
                 }
-                let slots = 12usize;
-                let sw = (w * 0.88) / slots as f32;
-                let total = sw * slots as f32;
-                let x0 = (w - total) * 0.5;
-                let y0 = h - sw * 0.9 - 8.0;
-                if y > y0 - 12.0 && y < y0 + sw && x > x0 && x < x0 + total {
-                    self.game.selected = (((x - x0) / sw) as usize).min(slots - 1);
+                let (x0, y0, sw) = hud::hotbar_geom(w, h);
+                let total = sw * hud::SLOTS as f32;
+                if y > y0 - 8.0 && y < y0 + sw && x > x0 && x < x0 + total {
+                    self.game.selected =
+                        (((x - x0) / sw).floor() as usize).min(hud::SLOTS - 1);
+                    logf(&format!("слот {}", self.game.selected));
                     return;
                 }
-                if x < w * 0.5 && y > h * 0.45 {
+                // Джойстик: вся левая половина ниже трети экрана
+                if x < w * 0.62 && y > h * 0.30 {
+                    logf(&format!("джойстик ({x:.0},{y:.0})"));
                     self.joy = Some(id);
-                    self.joy_center = (w * 0.15, h * 0.74);
-                    self.joy_radius = (h * 0.15).max(56.0);
-                    self.tilted = false;
+                    let (jc, jr) = joystick_geom(w, h);
+                    self.joy_center = jc;
+                    self.joy_radius = jr;
+                    // сразу считаем вектор — иначе палец «прилипает» к центру
+                    self.game.joy = joy_vec(x, y, jc, jr);
                 } else {
+                    logf(&format!("обзор ({x:.0},{y:.0})"));
                     self.look = Some((id, x, y));
                 }
             }
             ACTION_POINTER_DOWN => {
-                // Второй палец
                 if let Some(&(id, x, y)) = pointers.last() {
-                    if self.joy.is_none() && x < w * 0.5 && y > h * 0.45 {
+                    if self.joy.is_none() && x < w * 0.62 && y > h * 0.30 {
                         self.joy = Some(id);
-                        self.joy_center = (w * 0.15, h * 0.74);
-                        self.joy_radius = (h * 0.15).max(56.0);
+                        let (jc, jr) = joystick_geom(w, h);
+                        self.joy_center = jc;
+                        self.joy_radius = jr;
+                        self.game.joy = joy_vec(x, y, jc, jr);
                     } else if self.look.is_none() {
                         self.look = Some((id, x, y));
                     }
@@ -541,10 +743,7 @@ impl App {
                         }
                     }
                     if self.joy == Some(id) {
-                        let dx = (x - self.joy_center.0) / self.joy_radius;
-                        let dy = (y - self.joy_center.1) / self.joy_radius;
-                        let l = (dx * dx + dy * dy).sqrt();
-                        self.game.joy = if l > 1.0 { [dx / l, dy / l] } else { [dx, dy] };
+                        self.game.joy = joy_vec(x, y, self.joy_center, self.joy_radius);
                     }
                 }
             }
@@ -556,11 +755,11 @@ impl App {
                         self.look = None;
                     }
                 }
-                if self.joy == up_id {
+                if self.joy.is_some() && (self.joy == up_id || action == ACTION_CANCEL) {
                     self.joy = None;
                     self.game.joy = [0.0, 0.0];
                 }
-                if action == ACTION_UP {
+                if action == ACTION_UP || action == ACTION_CANCEL {
                     self.game.jump_held = false;
                 }
             }
@@ -572,103 +771,274 @@ impl App {
         unsafe {
             let code = AKeyEvent_getKeyCode(ev);
             let act = AKeyEvent_getAction(ev);
-            if act == AKEY_EVENT_ACTION_DOWN {
-                if code == AKEYCODE_BACK || code == AKEYCODE_ESCAPE {
-                    self.game.paused = !self.game.paused;
-                    let _ = std::fs::write(&self.save_path, self.game.save_data());
+            if act == AKEY_EVENT_ACTION_DOWN && (code == AKEYCODE_BACK || code == AKEYCODE_ESCAPE) {
+                if self.in_menu {
+                    self.quit();
                     return true;
                 }
+                self.game.paused = !self.game.paused;
+                if self.game.paused {
+                    self.game.joy = [0.0, 0.0];
+                    self.joy = None;
+                    self.save();
+                } else {
+                    self.last = Instant::now();
+                }
+                return true;
             }
             false
         }
     }
+
+    /// Выйти из меню в игру
+    fn enter_game(&mut self) {
+        self.in_menu = false;
+        self.game.paused = false;
+        self.game.joy = [0.0, 0.0];
+        self.look = None;
+        self.joy = None;
+        self.last = Instant::now();
+        logf("меню: играть");
+    }
+
+    /// Сгенерировать новый мир и начать игру
+    fn new_world(&mut self) {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| (d.subsec_nanos() ^ d.as_secs() as u32) | 1)
+            .unwrap_or(20260101);
+        self.game = Game::new(seed);
+        self.save();
+        self.enter_game();
+        logf(&format!("меню: новый мир, сид {seed}"));
+    }
+
+    /// Закрыть приложение
+    fn quit(&mut self) {
+        logf("меню: выход");
+        self.save();
+        self.quit_request = true;
+        unsafe {
+            let a = ACTIVITY.lock().map(|g| *g).unwrap_or(0);
+            if a != 0 {
+                ANativeActivity_finish(a as *mut ffi::ANativeActivity);
+            }
+        }
+    }
 }
 
-fn build_ui(game: &Game, ui: &mut Ui, out: &mut Vec<f32>) {
+/// Вектор джойстика из точки касания с мёртвой зоной в центре
+fn joy_vec(x: f32, y: f32, center: (f32, f32), radius: f32) -> [f32; 2] {
+    let dx = (x - center.0) / radius;
+    let dy = (y - center.1) / radius;
+    let l = (dx * dx + dy * dy).sqrt();
+    let dead = 0.16;
+    if l <= dead {
+        return [0.0, 0.0];
+    }
+    let k = ((l - dead) / (1.0 - dead)).min(1.0) / l;
+    [dx * k, dy * k]
+}
+
+/// Кнопки главного меню: (x, y, ширина, высота).
+/// 0 — играть, 1 — новый мир, 2 — выход.
+fn menu_buttons(w: f32, h: f32) -> [(f32, f32, f32, f32); 3] {
+    let bw = (w * 0.40).min(520.0).max(260.0);
+    let bh = (bw * 0.19).clamp(48.0, 92.0);
+    let gap = bh * 0.30;
+    let total = 3.0 * bh + 2.0 * gap;
+    let x = (w - bw) * 0.5;
+    let y0 = (h - total) * 0.5 + bh * 0.75;
+    [
+        (x, y0, bw, bh),
+        (x, y0 + bh + gap, bw, bh),
+        (x, y0 + 2.0 * (bh + gap), bw, bh),
+    ]
+}
+
+fn joystick_geom(w: f32, h: f32) -> ((f32, f32), f32) {
+    ((w * 0.16, h * 0.72), (h * 0.16).max(60.0))
+}
+
+fn build_ui(game: &Game, joy_center: (f32, f32), joy_active: bool, ui: &mut Ui) {
     ui.clear();
     let w = ui.w;
     let h = ui.h;
     let s = ui.scale;
 
+    // Прицел
     let cx = w * 0.5;
     let cy = h * 0.5;
     let t = 2.0 * s;
-    let col = [1.0, 1.0, 1.0, 0.8];
-    ui.rect(cx - 10.0 * s, cy - t * 0.5, 20.0 * s, t, col);
-    ui.rect(cx - t * 0.5, cy - 10.0 * s, t, 20.0 * s, col);
+    let col = [1.0, 1.0, 1.0, 0.85];
+    ui.rect(cx - 11.0 * s, cy - t * 0.5, 22.0 * s, t, col);
+    ui.rect(cx - t * 0.5, cy - 11.0 * s, t, 22.0 * s, col);
 
-    let slots = 12usize;
-    let sw = (w * 0.88) / slots as f32;
-    let total = sw * slots as f32;
-    let x0 = (w - total) * 0.5;
-    let y0 = h - sw * 0.9 - 8.0;
-    for i in 0..slots {
+    // Хотбар
+    let (x0, y0, sw) = hud::hotbar_geom(w, h);
+    let bh = sw * 0.95;
+    for i in 0..hud::SLOTS {
         let x = x0 + i as f32 * sw;
         let sel = i == game.selected;
-        let bg = if sel { [0.20, 0.20, 0.22, 0.92] } else { [0.08, 0.08, 0.10, 0.68] };
-        ui.rect(x + 2.0, y0, sw - 4.0, sw * 0.9, bg);
+        let bg = if sel { [0.16, 0.17, 0.20, 0.95] } else { [0.06, 0.07, 0.09, 0.70] };
+        ui.rect(x + 2.0, y0, sw - 4.0, bh, bg);
         let block = game.hotbar[i].block;
         let tile = blocks::face_tile(block, blocks::FACE_PY);
         let uv = texgen::tile_uv(tile);
-        ui.rect_uv(x + sw * 0.17, y0 + sw * 0.11, sw * 0.66, sw * 0.66, uv, [1.0, 1.0, 1.0, 1.0]);
+        ui.rect_uv(
+            x + sw * 0.16,
+            y0 + bh * 0.13,
+            sw * 0.68,
+            sw * 0.68,
+            uv,
+            [1.0, 1.0, 1.0, 1.0],
+        );
         if sel {
-            ui.frame(x + 2.0, y0, sw - 4.0, sw * 0.9, 2.5 * s, [1.0, 0.85, 0.2, 1.0]);
+            ui.frame(x + 2.0, y0, sw - 4.0, bh, 3.0 * s, [1.0, 0.85, 0.2, 1.0]);
         }
         if !game.creative && game.hotbar[i].count <= 0 {
-            ui.rect(x + 2.0, y0, sw - 4.0, sw * 0.9, [0.0, 0.0, 0.0, 0.55]);
+            ui.rect(x + 2.0, y0, sw - 4.0, bh, [0.0, 0.0, 0.0, 0.55]);
         }
     }
 
-    let (bw, bh) = (86.0 * s, 86.0 * s);
-    let bx = w - bw - 22.0 * s;
-    for i in 0..4 {
-        let by = h * 0.42 - i as f32 * (bh + 16.0 * s);
-        ui.rect(bx, by, bw, bh, [0.0, 0.0, 0.0, 0.42]);
-        ui.frame(bx, by, bw, bh, 2.0 * s, [1.0, 1.0, 1.0, 0.55]);
+    // Кнопки действий
+    let buttons = hud::action_buttons(w, h);
+    let ink = [1.0, 1.0, 1.0, 0.95];
+    for (i, (bx, by, bs)) in buttons.iter().enumerate() {
+        let (bx, by, bs) = (*bx, *by, *bs);
+        ui.circle(bx + bs * 0.5, by + bs * 0.5, bs * 0.5, [0.0, 0.0, 0.0, 0.40], 20);
+        ui.ring(bx + bs * 0.5, by + bs * 0.5, bs * 0.5, 2.0 * s, [1.0, 1.0, 1.0, 0.55], 20);
         match i {
             0 => {
-                ui.rect(bx + bw * 0.28, by + bh * 0.46, bw * 0.44, 5.0 * s, [0.92, 0.82, 0.5, 0.95]);
-                ui.rect(bx + bw * 0.46, by + bh * 0.28, 5.0 * s, bh * 0.46, [0.72, 0.58, 0.38, 0.95]);
+                // кирка: ручка + боёк
+                ui.rect(bx + bs * 0.46, by + bs * 0.30, 5.0 * s, bs * 0.46, ink);
+                ui.rect(bx + bs * 0.26, by + bs * 0.26, bs * 0.48, 5.0 * s, ink);
+                ui.rect(bx + bs * 0.24, by + bs * 0.30, 6.0 * s, bs * 0.16, ink);
             }
             1 => {
                 let uv2 = texgen::tile_uv(blocks::face_tile(blocks::STONE, blocks::FACE_PY));
-                ui.rect_uv(bx + bw * 0.28, by + bh * 0.28, bw * 0.44, bh * 0.44, uv2, [1.0, 1.0, 1.0, 1.0]);
+                ui.rect_uv(bx + bs * 0.26, by + bs * 0.26, bs * 0.48, bs * 0.48, uv2, [1.0, 1.0, 1.0, 1.0]);
             }
             2 => {
-                let ax = bx + bw * 0.5;
-                ui.rect(ax - 2.5 * s, by + bh * 0.30, 5.0 * s, bh * 0.28, [1.0, 1.0, 1.0, 0.95]);
-                for k in 0..3 {
-                    let ww = (14.0 - k as f32 * 4.0) * s;
-                    ui.rect(ax - ww * 0.5, by + bh * (0.28 + k as f32 * 0.05), ww, 3.0 * s, [1.0, 1.0, 1.0, 0.95]);
-                }
+                // прыжок: стрелка вверх
+                let ax = bx + bs * 0.5;
+                ui.tri(
+                    (ax, by + bs * 0.24),
+                    (ax - bs * 0.22, by + bs * 0.50),
+                    (ax + bs * 0.22, by + bs * 0.50),
+                    ink,
+                );
+                ui.rect(ax - 4.0 * s, by + bs * 0.46, 8.0 * s, bs * 0.24, ink);
             }
             _ => {
-                ui.rect(bx + bw * 0.32, by + bh * 0.26, 7.0 * s, bh * 0.46, [1.0, 1.0, 1.0, 0.9]);
-                ui.rect(bx + bw * 0.52, by + bh * 0.26, 7.0 * s, bh * 0.46, [1.0, 1.0, 1.0, 0.9]);
+                // пауза: две палочки
+                ui.rect(bx + bs * 0.30, by + bs * 0.26, 7.0 * s, bs * 0.48, ink);
+                ui.rect(bx + bs * 0.54, by + bs * 0.26, 7.0 * s, bs * 0.48, ink);
             }
         }
     }
 
-    let jc = (w * 0.15, h * 0.74);
-    let jr = (h * 0.15).max(56.0);
+    // Джойстик
+    let (def_center, jr) = joystick_geom(w, h);
+    let jc = if joy_active { joy_center } else { def_center };
     ui.circle(jc.0, jc.1, jr, [1.0, 1.0, 1.0, 0.10], 26);
     ui.ring(jc.0, jc.1, jr, 3.0 * s, [1.0, 1.0, 1.0, 0.32], 26);
     let knob = (jc.0 + game.joy[0] * jr * 0.55, jc.1 + game.joy[1] * jr * 0.55);
-    ui.circle(knob.0, knob.1, jr * 0.26, [1.0, 1.0, 1.0, 0.5], 18);
+    ui.circle(knob.0, knob.1, jr * 0.26, [1.0, 1.0, 1.0, 0.55], 18);
 
+    // Пауза
     if game.paused {
-        ui.rect(0.0, 0.0, w, h, [0.04, 0.06, 0.10, 0.6]);
-        let pw = 380.0 * s;
-        let ph = 130.0 * s;
+        ui.rect(0.0, 0.0, w, h, [0.03, 0.05, 0.09, 0.62]);
+        let pw = (w * 0.42).min(460.0 * s);
+        let ph = pw * 0.46;
         let px = w * 0.5 - pw * 0.5;
         let py = h * 0.5 - ph * 0.5;
-        ui.rect(px, py, pw, ph, [0.10, 0.14, 0.18, 0.95]);
+        ui.rect(px, py, pw, ph, [0.09, 0.12, 0.16, 0.96]);
         ui.frame(px, py, pw, ph, 2.0 * s, [0.35, 0.85, 0.45, 1.0]);
-        ui.rect(px + pw * 0.5 - 70.0 * s, py + ph * 0.45, 140.0 * s, 46.0 * s, [0.25, 0.65, 0.32, 0.95]);
+        let r = ph * 0.16;
+        let mx = w * 0.5 - r * 0.45;
+        let my = h * 0.5 + ph * 0.10;
+        ui.tri(
+            (mx + r * 0.9, my),
+            (mx - r * 0.5, my - r * 0.9),
+            (mx - r * 0.5, my + r * 0.9),
+            [0.75, 0.95, 0.80, 1.0],
+        );
+        let ts = ph * 0.16;
+        let label = "PAUSED - TAP TO CONTINUE";
+        let tw = Ui::text_width(ts, label);
+        ui.text((w - tw) * 0.5, py + ph * 0.18, ts, label, [0.85, 0.92, 0.98, 0.95]);
     }
 
-    out.clear();
-    out.extend_from_slice(&ui.verts);
+    // Отладка: fps, событий ввода, вектор джойстика, фокус окна
+    let focus = FOCUS.load(std::sync::atomic::Ordering::Relaxed);
+    let dbg = format!(
+        "FPS {:.0}  TOUCH {}  JOY {:.1},{:.1}  FOCUS {}",
+        game.fps, game.touch_events, game.joy[0], game.joy[1], focus
+    );
+    let ds = (11.0 * s).max(10.0);
+    ui.text(10.0 * s, 8.0 * s, ds, &dbg, [1.0, 1.0, 1.0, 0.55]);
+}
+
+/// Главное меню
+fn build_menu(ui: &mut Ui, touches: u32) {
+    ui.clear();
+    let w = ui.w;
+    let h = ui.h;
+    let s = ui.scale;
+
+    ui.rect(0.0, 0.0, w, h, [0.04, 0.07, 0.12, 0.70]);
+
+    let title = "RUSTCRAFT";
+    let size = (h * 0.15).min(w * 0.085).max(40.0);
+    let tw = Ui::text_width(size, title);
+    let tx = (w - tw) * 0.5;
+    let ty = h * 0.07;
+    // тень и текст
+    ui.text(tx + 3.0 * s, ty + 3.0 * s, size, title, [0.0, 0.0, 0.0, 0.45]);
+    ui.text(tx, ty, size, title, [0.98, 0.92, 0.70, 1.0]);
+
+    // Полоска блоков под заголовком
+    let tiles: [u8; 6] = [
+        blocks::GRASS,
+        blocks::DIRT,
+        blocks::STONE,
+        blocks::LOG,
+        blocks::LEAVES,
+        blocks::SAND,
+    ];
+    let ts = (h * 0.085).min(w * 0.06);
+    let gap = ts * 0.22;
+    let row_w = 6.0 * ts + 5.0 * gap;
+    let mut x = (w - row_w) * 0.5;
+    let y = ty + size + h * 0.035;
+    for b in tiles {
+        let uv = texgen::tile_uv(blocks::face_tile(b, blocks::FACE_PY));
+        ui.rect(x - 2.0 * s, y - 2.0 * s, ts + 4.0 * s, ts + 4.0 * s, [0.0, 0.0, 0.0, 0.55]);
+        ui.rect_uv(x, y, ts, ts, uv, [1.0, 1.0, 1.0, 1.0]);
+        x += ts + gap;
+    }
+
+    let buttons = menu_buttons(w, h);
+    let labels = ["PLAY", "NEW WORLD", "EXIT"];
+    for (i, &(bx, by, bw, bh)) in buttons.iter().enumerate() {
+        ui.rect(bx, by, bw, bh, [0.10, 0.12, 0.16, 0.94]);
+        ui.frame(bx, by, bw, bh, 2.0 * s, [0.45, 0.48, 0.54, 1.0]);
+        let label = labels[i];
+        let lsize = bh * 0.42;
+        let lw = Ui::text_width(lsize, label);
+        ui.text(
+            bx + (bw - lw) * 0.5,
+            by + (bh - lsize) * 0.5,
+            lsize,
+            label,
+            [0.95, 0.97, 1.0, 1.0],
+        );
+    }
+
+    let footer = format!("V{VERSION}   TOUCH {touches}");
+    let fs = (13.0 * s).max(11.0);
+    ui.text(14.0 * s, h - fs - 12.0 * s, fs, &footer, [0.80, 0.86, 0.92, 0.60]);
 }
 
 // ---------- Точки входа NativeActivity ----------
@@ -683,16 +1053,40 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
     if activity.is_null() {
         return;
     }
-    let data = &mut *(activity as *mut ANativeActivity);
+    let data = &mut *activity;
+    ACTIVITY.lock().map(|mut g| *g = activity as usize).ok();
     let save_dir = cstr(data.internalDataPath);
+    let ext_dir = cstr(data.externalDataPath);
+    let obb_dir = cstr(data.obbPath);
+    // Логи: первым делом obb — эту папку видно снаружи, а Android/data закрыт.
+    log_init(vec![
+        format!("{obb_dir}/{LOG_NAME}"),
+        format!("{ext_dir}/{LOG_NAME}"),
+        format!("{save_dir}/{LOG_NAME}"),
+    ]);
+    std::panic::set_hook(Box::new(|info| {
+        logf(&format!("ПАНИКА: {info}"));
+    }));
+    logf(&format!(
+        "onCreate: data='{save_dir}' ext='{ext_dir}' obb='{obb_dir}' sdk={}",
+        data.sdkVersion
+    ));
+
     let save_path = format!("{save_dir}/{SAVE_NAME}");
     let saved = std::fs::read(&save_path).unwrap_or_default();
+    logf(&format!("сохранение: {} байт", saved.len()));
     let game = Game::from_save(&saved, 1337);
+    logf(&format!(
+        "мир готов, спавн {:.1},{:.1},{:.1}",
+        game.player.pos.x, game.player.pos.y, game.player.pos.z
+    ));
 
     let app = App {
         game,
         save_path,
         window: std::ptr::null_mut(),
+        window_held: false,
+        pending_release: std::ptr::null_mut(),
         display: std::ptr::null_mut(),
         surface: std::ptr::null_mut(),
         context: std::ptr::null_mut(),
@@ -706,6 +1100,7 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
         u_ui_ortho: -1,
         u_ui_tex: -1,
         u_ui_col: -1,
+        u_ui_use_tex: -1,
         a_pos: -1,
         a_uv: -1,
         a_light: -1,
@@ -713,69 +1108,145 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
         ua_uv: -1,
         ready: false,
         tried_init: false,
-        last: std::time::Instant::now(),
+        in_menu: true,
+        touches: 0,
+        teardown_request: false,
+        quit_request: false,
+        last: Instant::now(),
         look: None,
         joy: None,
         joy_center: (0.0, 0.0),
         joy_radius: 80.0,
-        tilted: false,
+        frames: 0,
+        fps_t: Instant::now(),
     };
     *APP.lock().unwrap() = Some(Box::new(app));
 
-    // Регистрируем свои колбэки
+    // Подменяем колбэки. Порядок полей — как в native_activity.h.
     let cb = data.callbacks;
+    if cb.is_null() {
+        logf("onCreate: callbacks = null!");
+        return;
+    }
+    (*cb).onStart = cb_noop;
+    (*cb).onResume = cb_resume;
+    (*cb).onPause = cb_pause;
+    (*cb).onStop = cb_noop;
     (*cb).onInputQueueCreated = cb_input_queue_created;
     (*cb).onInputQueueDestroyed = cb_input_queue_destroyed;
     (*cb).onNativeWindowCreated = cb_window_created;
+    (*cb).onNativeWindowResized = cb_window_created;
     (*cb).onNativeWindowDestroyed = cb_window_destroyed;
     (*cb).onNativeWindowRedrawNeeded = cb_window_redraw;
+    (*cb).onWindowFocusChanged = cb_focus;
     (*cb).onDestroy = cb_destroy;
+    logf("onCreate: колбэки установлены");
 
     // on_create обязан вернуться, иначе система не доставит колбэки окна.
     // Поэтому весь рендер живёт в фоновом потоке (EGL-контекст привязан к нему).
     std::thread::spawn(move || {
-        // Looper этого потока: к нему привязываем очередь ввода
-        // Looper готовим первым делом, а очередь привязываем позже,
-        // когда система её создаст (иначе падение на attachLooper).
         let looper = unsafe { ALooper_prepare(0) };
-        let mut attached = false;
-        let mut it = 0u32;
+        logf(&format!("поток рендера запущен, looper={:?}", looper));
+        let mut tick: u64 = 0;
+        let mut attached_q: usize = 0;
         loop {
-            it += 1;
-            if !attached {
-                let q = INPUT_QUEUE
-                    .lock()
-                    .map(|g| *g as *mut AInputQueue)
-                    .unwrap_or(std::ptr::null_mut());
-                if !q.is_null() {
-                    unsafe { attach_input(q, looper) };
-                    attached = true;
+            tick += 1;
+            // Очередь ввода привязываем к looper этого потока (без колбэка:
+            // готовность приходит как ident из ALooper_pollOnce).
+            let q = INPUT_QUEUE.lock().map(|g| *g).unwrap_or(0);
+            if q != attached_q {
+                unsafe {
+                    if attached_q != 0 {
+                        AInputQueue_detachLooper(attached_q as *mut AInputQueue);
+                    }
+                    if q != 0 {
+                        attach_input(q as *mut AInputQueue, looper);
+                    }
                 }
+                attached_q = q;
             }
-            // Обрабатываем ввод и оконные сообщения этого потока
+            // Ждём кадр или ввод, затем выгребаем все готовые события.
+            // Если окна нет (свёрнуто) — спим долго, чтобы не жечь батарею.
+            let active = match APP.lock() {
+                Ok(g) => match g.as_ref() {
+                    Some(app) => app.ready && !app.window.is_null(),
+                    None => false,
+                },
+                Err(_) => false,
+            };
+            let first_wait = if active { FRAME_WAIT_MS } else { 120 };
             unsafe {
-                ALooper_pollOnce(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-            }
-            if it % 300 == 0 {
-                if let Ok(g) = APP.lock() {
-                    if let Some(a) = g.as_ref() {
-                        log_msg(LOG_INFO, &format!("тик {} window={:?} ready={}", it, a.window, a.ready));
+                // Ждём кадр или готовность ввода (нужен и для темпа 60 fps)
+                let ident = ALooper_pollOnce(
+                    first_wait,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                // Диагностика: какие ident отдаёт looper (1 = очередь ввода).
+                let n_ident = IDENT_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n_ident < 25 || ident >= 0 {
+                    logf(&format!(
+                        "looper ident {ident}, фокус {}",
+                        FOCUS.load(std::sync::atomic::Ordering::Relaxed)
+                    ));
+                }
+                // Один заход всегда: hasEvents() на части прошивок врёт,
+                // а getEvent при пустой очереди просто вернёт ошибку.
+                if poll_input() {
+                    // Ещё события — добираем, пока очередь готова
+                    for _ in 0..7 {
+                        if ALooper_pollOnce(
+                            0,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        ) < 0
+                        {
+                            break;
+                        }
+                        if !poll_input() {
+                            break;
+                        }
                     }
                 }
             }
+
             let mut alive = false;
             let mut need_init = false;
+            let mut need_teardown = false;
+            let mut quit = false;
             if let Ok(mut guard) = APP.lock() {
                 match guard.as_mut() {
                     Some(app) => {
                         alive = true;
-                        if !app.ready && !app.window.is_null() && !app.tried_init {
-                            need_init = true;
+                        if app.teardown_request {
+                            app.teardown_request = false;
+                            need_teardown = true;
+                        }
+                        if app.quit_request {
+                            quit = true;
                         } else if app.ready {
                             app.frame();
+                        } else if !app.window.is_null() && !app.tried_init {
+                            need_init = true;
                         }
                     }
                     None => alive = false,
+                }
+            }
+            if need_teardown {
+                if let Ok(mut guard) = APP.lock() {
+                    if let Some(app) = guard.as_mut() {
+                        // GL живёт только в этом потоке — рвём его здесь
+                        app.teardown_gl();
+                        // И только теперь отпускаем окно
+                        if !app.pending_release.is_null() {
+                            ANativeWindow_release(app.pending_release);
+                            app.pending_release = std::ptr::null_mut();
+                        }
+                        logf("GL освобождён в потоке рендера");
+                    }
                 }
             }
             if need_init {
@@ -785,141 +1256,239 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
                     }
                 }
             }
-            if !alive {
+            if quit {
+                if let Ok(mut guard) = APP.lock() {
+                    if let Some(app) = guard.as_mut() {
+                        app.teardown_gl();
+                        if !app.pending_release.is_null() {
+                            ANativeWindow_release(app.pending_release);
+                            app.pending_release = std::ptr::null_mut();
+                        }
+                        if app.window_held && !app.window.is_null() {
+                            ANativeWindow_release(app.window);
+                            app.window_held = false;
+                        }
+                    }
+                    *guard = None;
+                }
+                logf("поток рендера: приложение закрыто");
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            if !alive {
+                logf("поток рендера: приложение уничтожено");
+                break;
+            }
+            if active && tick % 300 == 0 {
+                let total = INPUT_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+                logf(&format!(
+                    "кадр {tick}, очередь {attached_q}, событий ввода {total}, фокус {}",
+                    FOCUS.load(std::sync::atomic::Ordering::Relaxed)
+                ));
+            }
         }
     });
 }
 
 // Очередь ввода сохраняем — её отдаёт колбэк onInputQueueCreated
 static INPUT_QUEUE: Mutex<usize> = Mutex::new(0);
+static INPUT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static IDENT_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static GEV_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe extern "C" fn cb_noop(_a: *mut ANativeActivity) {}
+
+/// Фокус окна: без него система не отдаёт касания.
+static FOCUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+unsafe extern "C" fn cb_focus(_a: *mut ANativeActivity, f: c_int) {
+    FOCUS.store(f, std::sync::atomic::Ordering::Relaxed);
+    logf(&format!("фокус окна: {f}"));
+}
+
+unsafe extern "C" fn cb_resume(_a: *mut ANativeActivity) {
+    logf("onResume");
+    if let Ok(mut g) = APP.lock() {
+        if let Some(app) = g.as_mut() {
+            app.last = Instant::now();
+        }
+    }
+}
+
+unsafe extern "C" fn cb_pause(_a: *mut ANativeActivity) {
+    logf("onPause");
+    if let Ok(mut g) = APP.lock() {
+        if let Some(app) = g.as_mut() {
+            if !app.game.paused {
+                app.game.paused = true;
+            }
+            app.save();
+        }
+    }
+}
 
 unsafe extern "C" fn cb_input_queue_created(_a: *mut ANativeActivity, q: *mut AInputQueue) {
     if let Ok(mut g) = INPUT_QUEUE.lock() {
         *g = q as usize;
     }
-    log_msg(LOG_INFO, "очередь ввода создана");
+    logf(&format!("очередь ввода создана {:?}", q));
 }
 
 unsafe extern "C" fn cb_input_queue_destroyed(_a: *mut ANativeActivity, _q: *mut AInputQueue) {
     if let Ok(mut g) = INPUT_QUEUE.lock() {
         *g = 0;
     }
+    logf("очередь ввода уничтожена");
 }
 
 unsafe extern "C" fn cb_window_created(_a: *mut ANativeActivity, w: ANativeWindowPtr) {
-    // Внимание: колбэк приходит из Java-потока. GL здесь вызывать нельзя —
-    // только запоминаем окно, инициализацию сделает поток рендера.
-    log_msg(LOG_INFO, "окно создано");
+    // Колбэк приходит из Java-потока: GL здесь нельзя, только запоминаем окно.
+    logf(&format!("окно создано {:?}", w));
     if let Ok(mut g) = APP.lock() {
         if let Some(app) = g.as_mut() {
+            // Старое окно не отпускаем тут: им ещё может пользоваться EGL
+            // в потоке рендера. Отпустит он сам, после teardown_gl.
+            if app.window_held && !app.window.is_null() && app.pending_release.is_null() {
+                app.pending_release = app.window;
+            }
             app.window = w;
+            app.window_held = !w.is_null();
+            if !w.is_null() {
+                ANativeWindow_acquire(w);
+            }
             app.ready = false;
             app.tried_init = false;
+            app.last = Instant::now();
         }
     }
 }
 
 unsafe extern "C" fn cb_window_destroyed(_a: *mut ANativeActivity, _w: ANativeWindowPtr) {
+    logf("окно уничтожено");
+    // GL трогать нельзя: контекст принадлежит потоку рендера.
     if let Ok(mut g) = APP.lock() {
         if let Some(app) = g.as_mut() {
             app.ready = false;
+            app.teardown_request = true;
+            // Отпускание окна — тоже в потоке рендера, после teardown_gl
+            if app.window_held && !app.window.is_null() {
+                if app.pending_release.is_null() {
+                    app.pending_release = app.window;
+                }
+            }
+            app.window = std::ptr::null_mut();
+            app.window_held = false;
         }
     }
 }
 
 unsafe extern "C" fn cb_window_redraw(_a: *mut ANativeActivity, _w: ANativeWindowPtr) {
-    if let Ok(mut g) = APP.lock() {
-        if let Some(app) = g.as_mut() {
-            app.frame();
-        }
-    }
+    // Кадры рисует только поток рендера: вызов GL отсюда роняет приложение.
 }
 
 unsafe extern "C" fn cb_destroy(_a: *mut ANativeActivity) {
+    logf("onDestroy: сохраняем и выходим");
     if let Ok(mut g) = APP.lock() {
         if let Some(app) = g.as_mut() {
-            let _ = std::fs::write(&app.save_path, app.game.save_data());
+            app.save();
+            app.quit_request = true;
         }
-        *g = None;
     }
 }
 
-/// Забрать все накопившиеся события ввода (вызывается из looper потока рендера)
-pub unsafe fn poll_input() {
-    let q = INPUT_QUEUE.lock().ok().map(|g| *g as *mut AInputQueue).unwrap_or(std::ptr::null_mut());
+/// Забрать одно событие ввода из очереди.
+/// Вызывать только когда looper сообщил о готовности очереди (ALooper_pollOnce >= 0),
+/// иначе AInputQueue_getEvent заблокирует поток рендера.
+pub unsafe fn poll_input() -> bool {
+    let q = INPUT_QUEUE
+        .lock()
+        .ok()
+        .map(|g| *g as *mut AInputQueue)
+        .unwrap_or(std::ptr::null_mut());
     if q.is_null() {
-        return;
+        return false;
     }
     unsafe {
-        loop {
-            let mut ev: *mut AInputEvent = std::ptr::null_mut();
-            // 0 — успех, отрицательное — нет событий/ошибка
-            let r = AInputQueue_getEvent(q, &mut ev);
-            if r < 0 || ev.is_null() {
-                break;
+        let mut ev: *mut AInputEvent = std::ptr::null_mut();
+        // 0 — успех, отрицательное — нет событий/ошибка
+        let r = AInputQueue_getEvent(q, &mut ev);
+        if r < 0 || ev.is_null() {
+            let f = GEV_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if f < 12 {
+                logf(&format!(
+                    "getEvent: r={r} has={}",
+                    AInputQueue_hasEvents(q)
+                ));
             }
-            let mut handled = 0;
-            if AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_MOTION {
-                let action = AMotionEvent_getAction(ev) & ACTION_MASK;
-                let n = AMotionEvent_getPointerCount(ev);
-                let mut pts = Vec::with_capacity(n);
-                for i in 0..n {
-                    pts.push((
-                        AMotionEvent_getPointerId(ev, i),
-                        AMotionEvent_getX(ev, i),
-                        AMotionEvent_getY(ev, i),
-                    ));
-                }
-                if let Ok(mut g) = APP.lock() {
-                    if let Some(app) = g.as_mut() {
-                        app.on_touch(action, &pts);
-                    }
-                }
-                handled = 1;
-            } else if AInputEvent_getType(ev) == AINPUT_EVENT_TYPE_KEY {
-                if let Ok(mut g) = APP.lock() {
-                    if let Some(app) = g.as_mut() {
-                        if app.on_key(ev) {
-                            handled = 1;
-                        }
-                    }
-                }
-            }
-            AInputQueue_finishEvent(q, ev, handled);
+            return false;
         }
+        let mut handled = 0;
+        // Как в android_native_app_glue: сначала пред-диспетчеризация.
+        if AInputQueue_preDispatchEvent(q, ev) == 0 {
+            // Ошибка в обработке одного события не должна убивать поток рендера
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_event(ev))) {
+                Ok(h) => handled = h,
+                Err(_) => {
+                    logf("паника при обработке ввода (поймана)");
+                    handled = 1;
+                }
+            }
+        }
+        AInputQueue_finishEvent(q, ev, handled);
+        true
     }
 }
 
-/// Колбэк looper: пришли события ввода
-unsafe extern "C" fn input_ready(_fd: c_int, _events: c_int, _data: *mut c_void) {
-    poll_input();
+/// Обработать одно событие. Возвращает 1, если событие поглощено.
+unsafe fn handle_event(ev: *mut AInputEvent) -> c_int {
+    let ty = AInputEvent_getType(ev);
+    if ty == AINPUT_EVENT_TYPE_MOTION {
+        let action = AMotionEvent_getAction(ev) & ACTION_MASK;
+        let raw_n = AMotionEvent_getPointerCount(ev);
+        // Защита: система иногда отдаёт неверное число указателей,
+        // а Vec::with_capacity с ним паникует (capacity overflow).
+        let n = if raw_n == 0 || raw_n > 32 { 1 } else { raw_n };
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            pts.push((
+                AMotionEvent_getPointerId(ev, i),
+                AMotionEvent_getX(ev, i),
+                AMotionEvent_getY(ev, i),
+            ));
+        }
+        // Диагностика: первые события ввода и все «нажатия»
+        let seq = INPUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if seq < 30 || action != ACTION_MOVE {
+            let p = pts.first().map(|p| (p.1, p.2)).unwrap_or((0.0, 0.0));
+            logf(&format!(
+                "ввод #{seq}: action={action} точек={raw_n} ({:.0},{:.0})",
+                p.0, p.1
+            ));
+        }
+        if let Ok(mut g) = APP.lock() {
+            if let Some(app) = g.as_mut() {
+                app.on_touch(action, &pts);
+            }
+        }
+        return 1;
+    } else if ty == AINPUT_EVENT_TYPE_KEY {
+        if let Ok(mut g) = APP.lock() {
+            if let Some(app) = g.as_mut() {
+                if app.on_key(ev) {
+                    return 1;
+                }
+            }
+        }
+    }
+    0
 }
 
-/// Прикрепить очередь ввода к looper текущего потока
+/// Прикрепить очередь ввода к looper текущего потока.
+/// Колбэк не передаём: по документации ALooper он вызывается только при
+/// ident == ALOOPER_POLL_CALLBACK (-2), а нам нужен обычный ident.
 pub unsafe fn attach_input(q: *mut AInputQueue, looper: *mut ALooper) {
     if q.is_null() || looper.is_null() {
         return;
     }
-    AInputQueue_attachLooper(q, looper, 1, Some(input_ready), std::ptr::null_mut());
-    log_msg(LOG_INFO, "очередь ввода прикреплена к looper рендера");
+    AInputQueue_attachLooper(q, looper, LOOPER_ID_INPUT, None, std::ptr::null_mut());
+    logf("очередь ввода прикреплена к looper рендера");
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

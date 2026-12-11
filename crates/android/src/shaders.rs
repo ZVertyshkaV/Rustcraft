@@ -50,7 +50,14 @@ precision mediump float;
 varying vec2 vUV;
 uniform sampler2D uTex;
 uniform vec4 uColor;
+uniform float uUseTex;
 void main() {
-    gl_FragColor = uColor;
+    if (uUseTex > 0.5) {
+        vec4 t = texture2D(uTex, vUV);
+        if (t.a < 0.05) discard;
+        gl_FragColor = vec4(t.rgb * uColor.rgb, t.a * uColor.a);
+    } else {
+        gl_FragColor = uColor;
+    }
 }
 "#;
