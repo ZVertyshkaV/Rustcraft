@@ -15,7 +15,7 @@ use std::time::Instant;
 const SAVE_NAME: &str = "world.rcw";
 const LOG_NAME: &str = "rustcraft.log";
 /// Версия сборки — должна совпадать с VERSION_NAME в android/pack.py
-const VERSION: &str = "2.0";
+const VERSION: &str = "2.1";
 /// Сколько ждать событий ввода или следующего кадра, мс (≈60 fps).
 const FRAME_WAIT_MS: i32 = 12;
 /// Идентификатор очереди ввода в looper (как LOOPER_ID_INPUT в app_glue)
@@ -900,7 +900,11 @@ impl App {
         logf(&format!("меню: новый мир, сид {seed}"));
     }
 
-    /// Закрыть приложение
+    /// Закрыть приложение.
+    ///
+    /// `ANativeActivity_finish` только просит систему закрыть активность.
+    /// Если этого мало (Android 12+ возвращает задачу из истории), после
+    /// сохранения мира завершаем процесс явно — данные уже на диске.
     fn quit(&mut self) {
         logf("меню: выход");
         self.save();
@@ -910,6 +914,9 @@ impl App {
             if a != 0 {
                 ANativeActivity_finish(a as *mut ffi::ANativeActivity);
             }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            logf("процесс завершён по кнопке «выход»");
+            ffi::_exit(0);
         }
     }
 }
@@ -1031,8 +1038,9 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
         let mut attached_q: usize = 0;
         loop {
             tick += 1;
-            // Очередь ввода привязываем к looper этого потока (без колбэка:
-            // готовность приходит как ident из ALooper_pollOnce).
+            // Очередь ввода привязывает сам колбэк onInputQueueCreated
+            // (в своём потоке). Здесь только страховка: если колбэк не смог
+            // привязать — пробуем ещё раз из потока рендера.
             let q = INPUT_QUEUE.lock().map(|g| *g).unwrap_or(0);
             if q != attached_q {
                 unsafe {
@@ -1165,6 +1173,8 @@ static INPUT_QUEUE: Mutex<usize> = Mutex::new(0);
 static INPUT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static IDENT_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static GEV_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Сколько событий ввода реально дошло до игры (видно в отладочной строке).
+static TOUCH_SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 unsafe extern "C" fn cb_noop(_a: *mut ANativeActivity) {}
 
@@ -1213,12 +1223,27 @@ unsafe extern "C" fn cb_input_queue_created(_a: *mut ANativeActivity, q: *mut AI
     if let Ok(mut g) = INPUT_QUEUE.lock() {
         *g = q as usize;
     }
+    // Раньше считалось, что очередь привязывает поток рендера. Теперь это
+    // делает сам колбэк: правила Android требуют attachLooper из того же
+    // потока, что и распаковка событий, иначе касания «теряются».
+    if !q.is_null() {
+        let looper = ALooper_forThread();
+        if !looper.is_null() {
+            unsafe { attach_input(q, looper) };
+        }
+    }
     logf(&format!("очередь ввода создана {:?}", q));
 }
 
-unsafe extern "C" fn cb_input_queue_destroyed(_a: *mut ANativeActivity, _q: *mut AInputQueue) {
+unsafe extern "C" fn cb_input_queue_destroyed(_a: *mut ANativeActivity, q: *mut AInputQueue) {
     if let Ok(mut g) = INPUT_QUEUE.lock() {
         *g = 0;
+    }
+    // Отвязка тоже обязательна в том же потоке: иначе после смены
+    // активности очередь остаётся висеть на чужом looper.
+    let looper = unsafe { ALooper_forThread() };
+    if !looper.is_null() && !q.is_null() {
+        unsafe { AInputQueue_detachLooper(q) };
     }
     logf("очередь ввода уничтожена");
 }
@@ -1368,6 +1393,8 @@ unsafe fn handle_event(ev: *mut AInputEvent) -> c_int {
         if let Ok(mut g) = APP.lock() {
             if let Some(app) = g.as_mut() {
                 app.on_touch(action, &pts);
+                TOUCH_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                app.game.touch_events = TOUCH_SEEN.load(std::sync::atomic::Ordering::Relaxed);
             }
         }
         return 1;

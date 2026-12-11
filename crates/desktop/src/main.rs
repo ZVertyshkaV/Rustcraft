@@ -8,7 +8,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("shot");
     match cmd {
-        "shot" => shot(),
+        "shot" => shot(),"view" => view_test(),
         "atlas" => atlas(),
         "probe" => probe(),
         "probe2" => probe2(),
@@ -177,13 +177,6 @@ fn probe8() {
     game.player.pitch = -0.6;
     game.time = 0.5;
     let img = render_soft(&mut game, 320, 180);
-    // Гистограмма тайлов в нижней половине кадра
-    let mut hist = [0u32; 64];
-    for y in 90..180 { for x in 0..320 {
-        hist[img.tile_map[y*320+x] as usize] += 1;
-    }}
-    let names = ["grass_top","grass_side","dirt","stone","cobble","sand","log_side","log_top","planks","leaves","glass","brick","obsidian","lava","water","portal","lamp","bedrock","snow","snow_side","sun","moon"];
-    for i in 0..22 { if hist[i] > 0 { println!("тайл {:2} {:12} {:6} px", i, names[i], hist[i]); } }
     println!("центр-низ px {:?}", &img.px[(160*320+160)*3..(160*320+160)*3+3]);
 }
 fn probe9() {
@@ -229,10 +222,11 @@ fn probe11() {
     game.player.pitch = -1.1;
     let img = render_soft(&mut game, 320, 180);
     img.write_ppm(std::path::Path::new("look_down.ppm")).unwrap();
-    let mut hist = [0u32; 32];
-    for i in 0..(320*180) { hist[img.tile_map[i] as usize] += 1; }
     println!("=== вид вниз ===");
-    for i in 0..24 { if hist[i] > 100 { println!(" тайл {i}: {} px", hist[i]); } }
+    for (x, y) in [(160usize, 90usize), (160, 140), (80, 170)] {
+        let i = y * 320 + x;
+        println!(" px({x},{y}) {:?}", &img.px[i * 3..i * 3 + 3]);
+    }
 }
 fn probe12() {
     let mut game = Game::new(1337);
@@ -243,12 +237,15 @@ fn probe12() {
     game.player.pos = math::V3::new(0.5, 60.0, 0.5);
     game.player.pitch = -0.5;
     let img = render_soft(&mut game, 320, 180);
-    let chars = ['.','g','d','s','c','n','l','L','p','v','G','b','o','w','W','P','*','#','x','X'];
+    // ASCII-карта по яркости: раньше брали номер тайла из карты пикселей,
+    // но она убрана из растеризатора ради скорости.
+    let ramp = b" .:-=+*#%@";
     for y in (0..180).step_by(4) {
         let mut line = String::new();
         for x in (0..320).step_by(4) {
-            let t = img.tile_map[y*320+x] as usize;
-            line.push(if t < chars.len() { chars[t] } else { '?' });
+            let i = (y * 320 + x) * 3;
+            let l = (img.px[i] as u32 * 3 + img.px[i + 1] as u32 * 4 + img.px[i + 2] as u32 * 2) / 9;
+            line.push(ramp[(l as usize * (ramp.len() - 1)) / 255] as char);
         }
         println!("{line}");
     }
@@ -265,8 +262,7 @@ fn probe13() {
     let img = render_soft(&mut game, 320, 180);
     for (x,y) in [(160,120),(160,150),(160,175),(60,170),(280,170),(160,90)] {
         let i = y*320+x;
-        println!("px({x:3},{y:3}) тайл={:2} глубина={:6.1} цвет={:?}",
-            img.tile_map[i], img.depth_map[i], &img.px[i*3..i*3+3]);
+        println!("px({x:3},{y:3}) цвет={:?}", &img.px[i*3..i*3+3]);
     }
 }
 fn probe14() {
@@ -280,10 +276,10 @@ fn probe14() {
     // Отключаем туман
     let mut img = render_soft(&mut game, 320, 180);
     img.write_ppm(std::path::Path::new("nofog.ppm")).unwrap();
-    let names = ["трава_верх","трава_бок","земля","камень","булыж","песок","бревно","срез","доски","листва","стекло","кирпич","обсид","лава","вода","портал","лампа","бедрок","снег","снег_бок","солнце","луна"];
-    let mut hist = [0u32; 24];
-    for i in 0..(320*180) { hist[img.tile_map[i] as usize] += 1; }
-    for i in 0..22 { if hist[i] > 50 { println!("{:12} {:6} px", names[i], hist[i]); } }
+    for (x, y) in [(160usize, 120usize), (160, 160), (60, 175)] {
+        let i = y * 320 + x;
+        println!("px({x},{y}) {:?}", &img.px[i * 3..i * 3 + 3]);
+    }
 }
 fn probe15() {
     let mut game = Game::new(1337);
@@ -335,6 +331,73 @@ fn beauty() {
     img.write_ppm(std::path::Path::new("beauty.ppm")).unwrap();
     println!("beauty.ppm готов");
 }
+/// Проверка камеры: точка прямо по направлению взгляда обязана оказаться
+/// в центре кадра. Раньше эта команда использовалась при поиске «поворота
+/// на 45°», теперь оставлена как регрессионный тест.
+fn view_test() {
+    let mut game = Game::new(1337);
+    game.world.ensure_around(0.5, 0.5, 4);
+    for _ in 0..40 { game.rebuild_dirty(); }
+    game.set_size(960.0, 540.0);
+    let mut bad = 0;
+    for (yaw, pitch) in [
+        (0.0f32, 0.0f32),
+        (0.9, 0.0),
+        (-0.9, 0.0),
+        (1.5707964, 0.0),
+        (0.0, 0.6),
+        (0.0, -0.6),
+        (0.7, 0.35),
+        (2.4, -0.2),
+    ] {
+        game.player.yaw = yaw;
+        game.player.pitch = pitch;
+        let vp = game.view_proj();
+        let e = game.player.eye();
+        let d = game.player.dir();
+        let p = [e.x + d.x * 5.0, e.y + d.y * 5.0, e.z + d.z * 5.0];
+        let c = [
+            vp[0] * p[0] + vp[4] * p[1] + vp[8] * p[2] + vp[12],
+            vp[1] * p[0] + vp[5] * p[1] + vp[9] * p[2] + vp[13],
+            vp[3] * p[0] + vp[7] * p[1] + vp[11] * p[2] + vp[15],
+        ];
+        let ndc = (c[0] / c[2], c[1] / c[2]);
+        let ok = ndc.0.abs() < 1e-3 && ndc.1.abs() < 1e-3;
+        if !ok { bad += 1; }
+        println!("yaw {yaw:6.2} pitch {pitch:6.2} -> ndc ({:+.4},{:+.4}) {}", ndc.0, ndc.1, if ok { "ok" } else { "СМЕЩЕНО" });
+    }
+    // Правая рука: точка чуть правее оси взгляда должна уйти вправо по экрану,
+    // и одинаково вверх и вниз — иначе картинка завалена вбок.
+    game.player.yaw = 0.0;
+    game.player.pitch = 0.0;
+    let vp = game.view_proj();
+    let e = game.player.eye();
+    let mut ndc_x = 0.0;
+    for dy in [-2.0f32, 0.0, 2.0] {
+        let r = [e.x + 1.0, e.y + dy, e.z - 5.0];
+        let c = [
+            vp[0] * r[0] + vp[4] * r[1] + vp[8] * r[2] + vp[12],
+            vp[1] * r[0] + vp[5] * r[1] + vp[9] * r[2] + vp[13],
+            vp[3] * r[0] + vp[7] * r[1] + vp[11] * r[2] + vp[15],
+        ];
+        ndc_x = c[0] / c[2];
+        println!("  точка (+1, {:+.0}, -5) -> ndc x {:+.4}", dy, ndc_x);
+    }
+    println!("сдвиг кадра вбок: {:.4} (0 — горизонт ровный)", ndc_x);
+
+    // Движение: «вперёд» должно совпадать с направлением взгляда
+    let mut g2 = Game::new(1337);
+    g2.world.ensure_around(0.5, 0.5, 4);
+    g2.player.pos = math::V3::new(0.5, 80.0, 0.5);
+    g2.flying = true;
+    g2.player.yaw = 0.0;
+    let z0 = g2.player.pos.z;
+    g2.joy = [0.0, 1.0];
+    g2.update(0.1);
+    println!("вперёд при yaw=0: dz={:+.2} (должно быть отрицательным — в сторону взгляда)", g2.player.pos.z - z0);
+    println!("итог: смещённых ракурсов {bad}");
+}
+
 fn shot() {
     let mut game = Game::new(1337);
     // Прогреваем генерацию и меши

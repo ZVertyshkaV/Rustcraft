@@ -11,23 +11,11 @@ pub struct Raster {
     pub h: usize,
     pub px: Vec<u8>, // RGB8
     pub z: Vec<f32>,
-    pub tile_map: Vec<u8>,
-    pub depth_map: Vec<f32>,
     /// Проход прозрачных блоков: не пишем глубину и смешиваем цвет
     pub alpha_pass: bool,
     pub sky: V3,
     pub fog_near: f32,
     pub fog_far: f32,
-}
-
-#[derive(Clone, Copy)]
-struct Vert {
-    /// экранные координаты (пиксели) и w (расстояние)
-    x: f32,
-    y: f32,
-    w: f32,
-    uv: [f32; 2],
-    light: [f32; 3],
 }
 
 impl Raster {
@@ -37,8 +25,6 @@ impl Raster {
             h,
             px: vec![0; w * h * 3],
             z: vec![f32::INFINITY; w * h],
-            tile_map: vec![0u8; w * h],
-            depth_map: vec![0.0f32; w * h],
             alpha_pass: false,
             sky: V3::new(0.53, 0.79, 0.92),
             fog_near: 44.0,
@@ -49,12 +35,19 @@ impl Raster {
     pub fn clear(&mut self) {
         let s = self.sky;
         let (r, g, b) = ((s.x * 255.0) as u8, (s.y * 255.0) as u8, (s.z * 255.0) as u8);
-        for i in 0..(self.w * self.h) {
-            self.px[i * 3] = r;
-            self.px[i * 3 + 1] = g;
-            self.px[i * 3 + 2] = b;
-            self.z[i] = f32::INFINITY;
+        // Заливаем одну строку за раз: раньше на каждый пиксель приходилось
+        // три отдельные записи в кучу (rgb), это заметно било по FPS.
+        let mut row = vec![0u8; self.w * 3];
+        for px in row.chunks_exact_mut(3) {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
         }
+        for y in 0..self.h {
+            let o = y * self.w * 3;
+            self.px[o..o + row.len()].copy_from_slice(&row);
+        }
+        self.z.fill(f32::INFINITY);
     }
 
     pub fn write_ppm(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -176,11 +169,12 @@ impl Raster {
                     continue;
                 }
                 let depth = 1.0 / iw;
+                // Глубина проверяется раньше выборки текстуры: закрытые
+                // пиксели не тратят на себя ни UV, ни чтение атласа.
                 let idx = y * self.w + x;
                 if !self.alpha_pass && depth >= self.z[idx] {
                     continue;
                 }
-
                 let u = (w0 * a.3[0] * ia + w1 * b.3[0] * ib + w2 * c.3[0] * ic) * depth;
                 let vv = (w0 * a.3[1] * ia + w1 * b.3[1] * ib + w2 * c.3[1] * ic) * depth;
                 let sh = (w0 * a.4[0] * ia + w1 * b.4[0] * ib + w2 * c.4[0] * ic) * depth;
@@ -189,8 +183,6 @@ impl Raster {
 
                 let tx = ((u * ATLAS as f32) as usize).min(ATLAS - 1);
                 let ty = ((vv * ATLAS as f32) as usize).min(ATLAS - 1);
-                self.tile_map[idx] = ((ty / 32) * 8 + (tx / 32)) as u8;
-                self.depth_map[idx] = depth;
                 let ti = (ty * ATLAS + tx) * 4;
                 let alpha = tex[ti + 3] as f32 / 255.0;
                 if alpha < 0.04 {

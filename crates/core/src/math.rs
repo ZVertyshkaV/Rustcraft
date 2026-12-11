@@ -103,19 +103,32 @@ pub fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> M4 {
     m
 }
 
-/// Видовая матрица: обратное вращение камеры и перенос на -eye
+/// Видовая матрица камеры.
+///
+/// Строится из направления взгляда, а не из отдельных поворотов: тогда камера
+/// и `Player::dir()` (по нему бьёт рейкаст) физически не могут разъехаться.
+/// Базис: f — вперёд (куда смотрим), r — вправо, u — вверх.
+/// В column-major поворот вида = (r, u, -f).
 pub fn view(eye: V3, yaw: f32, pitch: f32) -> M4 {
-    // Поворот камеры — сначала вокруг Y (yaw), затем вокруг X (pitch).
-    // В column-major это mul(&rot_y(yaw), &rot_x(pitch)): rot_x применяется
-    // к вектору первым. Обратный порядок давал наклон камеры на 45°.
-    let rot = mul(&rot_y(yaw), &rot_x(pitch));
-    // rot^T для ортонормированной матрицы
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    // Ровно та же формула, что в Player::dir()
+    let f = V3::new(-sy * cp, sp, -cy * cp);
+    let r = V3::new(cy, 0.0, -sy);
+    let u = V3::new(sy * sp, cp, cy * sp);
+
+    // R^T: строки — базисные векторы камеры
     let mut rt = [0.0f32; 16];
-    for c in 0..4 {
-        for r in 0..4 {
-            rt[c * 4 + r] = rot[r * 4 + c];
-        }
-    }
+    rt[0] = r.x;
+    rt[4] = r.y;
+    rt[8] = r.z;
+    rt[1] = u.x;
+    rt[5] = u.y;
+    rt[9] = u.z;
+    rt[2] = -f.x;
+    rt[6] = -f.y;
+    rt[10] = -f.z;
+    rt[15] = 1.0;
     mul(&rt, &translate(-eye.x, -eye.y, -eye.z))
 }
 

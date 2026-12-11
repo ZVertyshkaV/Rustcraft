@@ -226,8 +226,9 @@ impl Game {
             let speed = 11.0;
             let s = self.player.yaw.sin();
             let c = self.player.yaw.cos();
+            // «Вперёд» — в сторону взгляда, то есть в −Z при yaw = 0.
             let mvx = (wish[0] * c + wish[1] * s) * speed;
-            let mvz = (-wish[0] * s + wish[1] * c) * speed;
+            let mvz = (wish[0] * s - wish[1] * c) * speed;
             self.player.pos.x += mvx * dt;
             self.player.pos.z += mvz * dt;
             if self.jump_held {

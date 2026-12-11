@@ -35,8 +35,8 @@ V2_BLOCK_ID = 0x7109871A
 PADDING_BLOCK_ID = 0x42726577
 ZIPALIGN_EXTRA_ID = 0xD935
 MAGIC = b"APK Sig Block 42"
-VERSION_NAME = "2.0"
-VERSION_CODE = 10
+VERSION_NAME = "2.1"
+VERSION_CODE = 11
 # Сюда упаковщик складывает готовый APK (и чистит старые сборки).
 # RUSTCRAFT_DIST=none — никуда не копировать (сборка в CI).
 DIST_DIR = os.environ.get("RUSTCRAFT_DIST", "/storage/emulated/0/Download/QwenDownloads")

@@ -79,6 +79,8 @@ pub fn action_pointer_index(action: i32) -> usize {
 #[link(name = "android")]
 extern "C" {
     pub fn ANativeActivity_finish(activity: *mut ANativeActivity);
+    /// `void _exit(int)` из libc — завершение процесса.
+    pub fn _exit(code: c_int) -> !;
     pub fn ANativeWindow_acquire(w: ANativeWindowPtr);
     pub fn ANativeWindow_release(w: ANativeWindowPtr);
     pub fn ANativeWindow_getWidth(w: ANativeWindowPtr) -> c_int;
@@ -107,6 +109,7 @@ extern "C" {
     pub fn AKeyEvent_getKeyCode(ev: *const AInputEvent) -> i32;
 
     pub fn ALooper_prepare(opts: i32) -> *mut ALooper;
+    pub fn ALooper_forThread() -> *mut ALooper;
     pub fn ALooper_pollAll(
         timeoutMillis: i32,
         outFd: *mut i32,

@@ -114,12 +114,13 @@ impl Player {
             SPEED
         };
 
-        // Направление движения в мире
+        // Направление движения в мире.
+        // Взгляд при yaw=0 смотрит в −Z, значит «вперёд» — это −Z, а не +Z.
         let s = self.yaw.sin();
         let c = self.yaw.cos();
         let (wx, wz) = (wish[0], wish[1]);
         let mvx = wx * c + wz * s;
-        let mvz = -wx * s + wz * c;
+        let mvz = wx * s - wz * c;
 
         let accel = if self.on_ground { 42.0 } else if self.in_water { 18.0 } else { 12.0 };
         let target_vx = mvx * speed;
