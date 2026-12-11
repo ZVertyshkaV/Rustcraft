@@ -72,17 +72,21 @@ impl Raster {
         tex: &[u8],
         tint: V3,
     ) {
-        // Клиппинг по ближней плоскости в clip-пространстве (w > NEAR)
-        let mut poly: Vec<([f32; 3], [f32; 2], [f32; 3])> = Vec::with_capacity(4);
+        // Клиппинг по ближней плоскости в clip-пространстве (w > NEAR).
+        // Фиксированный буфер: раньше на каждый треугольник выделялся Vec,
+        // а их сотни тысяч за кадр.
+        let mut poly = [([0f32; 3], [0f32; 2], [0f32; 3]); 4];
+        let mut pn = 0usize;
         for i in 0..3 {
             let a = (v[i], uv[i], light[i]);
             let b = (v[(i + 1) % 3], uv[(i + 1) % 3], light[(i + 1) % 3]);
             let ina = a.0[2] > NEAR;
             let inb = b.0[2] > NEAR;
-            if ina {
-                poly.push(a);
+            if ina && pn < 4 {
+                poly[pn] = a;
+                pn += 1;
             }
-            if ina != inb {
+            if ina != inb && pn < 4 {
                 let t = (NEAR - a.0[2]) / (b.0[2] - a.0[2]);
                 let p = [
                     a.0[0] + (b.0[0] - a.0[0]) * t,
@@ -95,10 +99,11 @@ impl Raster {
                     a.2[1] + (b.2[1] - a.2[1]) * t,
                     a.2[2] + (b.2[2] - a.2[2]) * t,
                 ];
-                poly.push((p, u, l));
+                poly[pn] = (p, u, l);
+                pn += 1;
             }
         }
-        if poly.len() < 3 {
+        if pn < 3 {
             return;
         }
 
@@ -110,7 +115,7 @@ impl Raster {
             (sx, sy, p[2])
         };
 
-        for k in 1..(poly.len() - 1) {
+        for k in 1..(pn - 1) {
             let a = poly[0];
             let b = poly[k];
             let c = poly[k + 1];

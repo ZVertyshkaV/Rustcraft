@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/android", "crates/desktop"]
+members = ["crates/core", "crates/android", "crates/desktop", "crates/pc"]
 resolver = "2"
 
 [profile.release]

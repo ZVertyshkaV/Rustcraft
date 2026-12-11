@@ -105,6 +105,9 @@ pub fn perspective(fovy: f32, aspect: f32, near: f32, far: f32) -> M4 {
 
 /// Видовая матрица: обратное вращение камеры и перенос на -eye
 pub fn view(eye: V3, yaw: f32, pitch: f32) -> M4 {
+    // Поворот камеры — сначала вокруг Y (yaw), затем вокруг X (pitch).
+    // В column-major это mul(&rot_y(yaw), &rot_x(pitch)): rot_x применяется
+    // к вектору первым. Обратный порядок давал наклон камеры на 45°.
     let rot = mul(&rot_y(yaw), &rot_x(pitch));
     // rot^T для ортонормированной матрицы
     let mut rt = [0.0f32; 16];

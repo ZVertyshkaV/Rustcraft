@@ -13,12 +13,23 @@
 
 - **Готовый APK** — [Releases](https://github.com/ZVertyshkaV/rustcraft/releases/latest)
 - **Свежая сборка из main** — вкладка [Actions](https://github.com/ZVertyshkaV/rustcraft/actions):
-  артефакт `RustCraft-apk` в последнем успешном запуске.
+  артефакты `RustCraft-apk` (телефон) и `RustCraft-windows` (ПК) в последнем
+  успешном запуске.
 
 APK подписан самодельным ключом из `android/signing-key.pem`. Если ставите сборку
 поверх другой подписи — сначала удалите старую версию.
 
 Требования: Android 7.0+ (API 24), arm64.
+
+## Версия для ПК
+
+`crates/pc` — отдельное окно Win32 с программным рендером: никаких OpenGL,
+драйверов и внешних крейтов, только `std` и FFI к `user32`/`gdi32`. Собирается
+в один `rustcraft.exe`, мир хранится в `%LOCALAPPDATA%\RustCraft\world.rcw`.
+
+Управление: `WASD` — ходьба, `Space` — прыжок, `Shift` — бег, `F` — полёт,
+`C` — творческий режим, `1`–`9`/`Q`/`E`/`R` — слоты, ЛКМ — копать,
+ПКМ — ставить, `Esc` — пауза, `F3` — отладка.
 
 ## Что уже есть
 
@@ -44,6 +55,7 @@ APK подписан самодельным ключом из `android/signing-k
 ```
 crates/core      движок: мир, блоки, игрок, рейкаст, мешер, HUD, шейдерный текст
 crates/android   NativeActivity через FFI: EGL/GLES2, поток рендера, очередь ввода
+crates/pc        ПК-версия: окно Win32 + программный рендер, без внешних крейтов
 crates/desktop   утилита rustcraft-tools: сборка ассетов и отладка на ПК
 android/         упаковщик APK на Python (zip + подпись по схеме v2, без SDK)
 ```
@@ -99,7 +111,8 @@ python3 android/pack.py          # положит APK в Downloads/QwenDownloads
 ### Десктоп
 
 ```sh
-cargo run -p rustcraft-desktop
+cargo run -p rustcraft-pc --release      # ПК-версия, окно Win32
+cargo run -p rustcraft-desktop --bin rustcraft-tools -- shot   # утилиты
 ```
 
 ## Версия

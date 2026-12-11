@@ -6,6 +6,7 @@ use ffi::*;
 use rustcraft_core::blocks;
 use rustcraft_core::hud::{self, Ui};
 use rustcraft_core::texgen;
+use rustcraft_core::ui::{self, Action, MenuButton, PauseButton};
 use rustcraft_core::Game;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::Mutex;
@@ -59,9 +60,21 @@ struct App {
     last: Instant,
     // ввод
     look: Option<(i32, f32, f32)>,
+    /// Куда и когда началось «обзорное» касание — чтобы отличить свайп
+    /// от короткого тапа (тап по миру = сломать блок).
+    look_start: (f32, f32),
+    look_t0: Instant,
+    look_moved: f32,
     joy: Option<i32>,
     joy_center: (f32, f32),
     joy_radius: f32,
+    /// Отладочная строка (FPS, счётчик ввода). Включается тройным тапом
+    /// по левому верхнему углу.
+    debug: bool,
+    debug_taps: u32,
+    debug_t: Instant,
+    /// Когда последний раз сохраняли мир
+    autosave_t: Instant,
     // статистика
     frames: u64,
     fps_t: Instant,
@@ -532,9 +545,12 @@ impl App {
             // ---------- HUD / меню ----------
             let mut ui = Ui::new(w, h);
             if self.in_menu {
-                build_menu(&mut ui, self.touches);
+                ui::draw_menu(&mut ui, self.touches, VERSION);
             } else {
-                build_ui(&self.game, self.joy_center, self.joy.is_some(), &mut ui);
+                ui::draw_hud(&mut ui, &self.game, self.joy_center, self.joy.is_some(), self.debug);
+                if self.game.paused {
+                    ui::draw_pause(&mut ui, &self.game);
+                }
             }
             if ui.verts.is_empty() {
                 eglSwapBuffers(self.display, self.surface);
@@ -612,6 +628,12 @@ impl App {
             logf(&format!("кадр {} отрисован", self.frames + 1));
         }
 
+        // Автосохранение раз в минуту игры
+        if !self.in_menu && !self.game.paused && self.autosave_t.elapsed().as_secs() >= 60 {
+            self.autosave_t = now;
+            self.save();
+        }
+
         self.frames += 1;
         let el = self.fps_t.elapsed().as_secs_f32();
         if el >= 5.0 {
@@ -647,90 +669,105 @@ impl App {
         self.touches = self.touches.wrapping_add(1);
         self.game.touch_events = self.touches;
 
+        // Тройной тап по левому верхнему углу — отладочная строка.
+        if action == ACTION_DOWN {
+            if let Some(&(_, x, y)) = pointers.first() {
+                if x < 72.0 && y < 72.0 {
+                    if self.debug_t.elapsed().as_secs_f32() > 1.5 {
+                        self.debug_taps = 0;
+                    }
+                    self.debug_t = Instant::now();
+                    self.debug_taps += 1;
+                    if self.debug_taps >= 3 {
+                        self.debug = !self.debug;
+                        self.debug_taps = 0;
+                        logf(&format!("отладка: {}", self.debug));
+                    }
+                }
+            }
+        }
+
         // ---------- Главное меню ----------
         if self.in_menu {
             if action == ACTION_DOWN {
-                let Some(&(id, x, y)) = pointers.first() else { return };
-                self.look = Some((id, x, y));
-                let buttons = menu_buttons(w, h);
-                for (i, (bx, by, bw, bh)) in buttons.iter().enumerate() {
-                    if x > *bx && x < *bx + bw && y > *by && y < *by + bh {
-                        logf(&format!("меню: нажата кнопка {i}"));
-                        match i {
-                            0 => self.enter_game(),
-                            1 => self.new_world(),
-                            _ => self.quit(),
-                        }
-                        return;
+                let Some(&(_, x, y)) = pointers.first() else { return };
+                match ui::hit_menu(w, h, x, y) {
+                    Some(MenuButton::Play) => {
+                        logf("меню: играть");
+                        self.enter_game();
                     }
+                    Some(MenuButton::NewWorld) => {
+                        logf("меню: новый мир");
+                        self.new_world();
+                    }
+                    Some(MenuButton::Quit) => self.quit(),
+                    None => {}
                 }
-            } else if action == ACTION_UP || action == ACTION_CANCEL {
-                self.look = None;
             }
             return;
         }
 
-        let buttons = hud::action_buttons(w, h);
+        // ---------- Пауза ----------
+        if self.game.paused {
+            if action == ACTION_DOWN {
+                let Some(&(_, x, y)) = pointers.first() else { return };
+                match ui::hit_pause(w, h, x, y) {
+                    Some(PauseButton::Resume) => {
+                        self.game.paused = false;
+                        self.last = Instant::now();
+                        logf("пауза снята");
+                    }
+                    Some(PauseButton::NewWorld) => self.new_world(),
+                    Some(PauseButton::ToggleCreative) => {
+                        self.game.creative = !self.game.creative;
+                        logf(&format!("творческий режим: {}", self.game.creative));
+                    }
+                    Some(PauseButton::MainMenu) => {
+                        self.save();
+                        self.enter_menu();
+                    }
+                    Some(PauseButton::Exit) => self.quit(),
+                    None => {}
+                }
+            }
+            return;
+        }
+
         match action {
             ACTION_DOWN => {
                 let Some(&(id, x, y)) = pointers.first() else { return };
-                if self.game.paused {
-                    // Любой тап по экрану возобновляет игру
-                    self.game.paused = false;
-                    self.last = Instant::now();
-                    self.save();
-                    logf("пауза снята тапом");
+
+                if let Some(a) = ui::hit_action(w, h, x, y) {
+                    logf(&format!("кнопка {a:?} ({x:.0},{y:.0})"));
+                    self.press_action(a);
                     return;
                 }
-                for (i, (bx, by, bs)) in buttons.iter().enumerate() {
-                    if x > *bx - 6.0 && x < *bx + bs + 6.0 && y > *by - 6.0 && y < *by + bs + 6.0 {
-                        logf(&format!("кнопка {i} ({x:.0},{y:.0})"));
-                        match i {
-                            0 => self.game.press_dig(),
-                            1 => self.game.press_place(),
-                            2 => self.game.jump_held = true,
-                            _ => {
-                                self.game.paused = true;
-                                self.game.joy = [0.0, 0.0];
-                                self.joy = None;
-                                self.save();
-                            }
-                        }
-                        return;
-                    }
-                }
-                let (x0, y0, sw) = hud::hotbar_geom(w, h);
-                let total = sw * hud::SLOTS as f32;
-                if y > y0 - 8.0 && y < y0 + sw && x > x0 && x < x0 + total {
-                    self.game.selected =
-                        (((x - x0) / sw).floor() as usize).min(hud::SLOTS - 1);
-                    logf(&format!("слот {}", self.game.selected));
+                if let Some(slot) = ui::hit_hotbar(w, h, x, y) {
+                    self.game.selected = slot;
+                    logf(&format!("слот {slot}"));
                     return;
                 }
-                // Джойстик: вся левая половина ниже трети экрана
-                if x < w * 0.62 && y > h * 0.30 {
-                    logf(&format!("джойстик ({x:.0},{y:.0})"));
+                if ui::is_joystick_zone(w, h, x, y) {
                     self.joy = Some(id);
-                    let (jc, jr) = joystick_geom(w, h);
+                    let (jc, jr) = ui::joystick_geom(w, h);
                     self.joy_center = jc;
                     self.joy_radius = jr;
-                    // сразу считаем вектор — иначе палец «прилипает» к центру
-                    self.game.joy = joy_vec(x, y, jc, jr);
+                    // Сразу считаем вектор — иначе палец «прилипает» к центру
+                    self.game.joy = ui::joy_vec(x, y, jc, jr);
                 } else {
-                    logf(&format!("обзор ({x:.0},{y:.0})"));
-                    self.look = Some((id, x, y));
+                    self.begin_look(id, x, y);
                 }
             }
             ACTION_POINTER_DOWN => {
                 if let Some(&(id, x, y)) = pointers.last() {
-                    if self.joy.is_none() && x < w * 0.62 && y > h * 0.30 {
+                    if self.joy.is_none() && ui::is_joystick_zone(w, h, x, y) {
                         self.joy = Some(id);
-                        let (jc, jr) = joystick_geom(w, h);
+                        let (jc, jr) = ui::joystick_geom(w, h);
                         self.joy_center = jc;
                         self.joy_radius = jr;
-                        self.game.joy = joy_vec(x, y, jc, jr);
+                        self.game.joy = ui::joy_vec(x, y, jc, jr);
                     } else if self.look.is_none() {
-                        self.look = Some((id, x, y));
+                        self.begin_look(id, x, y);
                     }
                 }
             }
@@ -738,12 +775,14 @@ impl App {
                 for &(id, x, y) in pointers {
                     if let Some((lid, lx, ly)) = self.look {
                         if lid == id {
-                            self.game.touch_look(x - lx, y - ly);
+                            let (dx, dy) = (x - lx, y - ly);
+                            self.look_moved += (dx * dx + dy * dy).sqrt();
+                            self.game.touch_look(dx, dy);
                             self.look = Some((id, x, y));
                         }
                     }
                     if self.joy == Some(id) {
-                        self.game.joy = joy_vec(x, y, self.joy_center, self.joy_radius);
+                        self.game.joy = ui::joy_vec(x, y, self.joy_center, self.joy_radius);
                     }
                 }
             }
@@ -752,6 +791,14 @@ impl App {
                 let up_id = pointers.get(idx).map(|p| p.0);
                 if let Some((lid, _, _)) = self.look {
                     if Some(lid) == up_id {
+                        // Короткий тап по миру (без свайпа) — сломать блок.
+                        // Так играется привычнее, чем искать кнопку-кирку.
+                        let quick = self.look_moved < 14.0
+                            && self.look_t0.elapsed().as_millis() < 300
+                            && action != ACTION_CANCEL;
+                        if quick {
+                            self.game.press_dig();
+                        }
                         self.look = None;
                     }
                 }
@@ -764,6 +811,35 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn begin_look(&mut self, id: i32, x: f32, y: f32) {
+        self.look = Some((id, x, y));
+        self.look_start = (x, y);
+        self.look_t0 = Instant::now();
+        self.look_moved = 0.0;
+    }
+
+    fn press_action(&mut self, a: Action) {
+        match a {
+            Action::Dig => self.game.press_dig(),
+            Action::Place => self.game.press_place(),
+            Action::Jump => self.game.jump_held = true,
+            Action::Fly => {
+                self.game.flying = !self.game.flying;
+                if self.game.flying {
+                    self.game.jump_held = false;
+                }
+                logf(&format!("полёт: {}", self.game.flying));
+            }
+            Action::Pause => {
+                self.game.paused = true;
+                self.game.joy = [0.0, 0.0];
+                self.joy = None;
+                self.look = None;
+                self.save();
+            }
         }
     }
 
@@ -798,7 +874,18 @@ impl App {
         self.look = None;
         self.joy = None;
         self.last = Instant::now();
+        self.autosave_t = Instant::now();
         logf("меню: играть");
+    }
+
+    /// Вернуться в главное меню (мир остаётся в памяти)
+    fn enter_menu(&mut self) {
+        self.in_menu = true;
+        self.game.paused = false;
+        self.game.joy = [0.0, 0.0];
+        self.look = None;
+        self.joy = None;
+        logf("меню: главное");
     }
 
     /// Сгенерировать новый мир и начать игру
@@ -825,220 +912,6 @@ impl App {
             }
         }
     }
-}
-
-/// Вектор джойстика из точки касания с мёртвой зоной в центре
-fn joy_vec(x: f32, y: f32, center: (f32, f32), radius: f32) -> [f32; 2] {
-    let dx = (x - center.0) / radius;
-    let dy = (y - center.1) / radius;
-    let l = (dx * dx + dy * dy).sqrt();
-    let dead = 0.16;
-    if l <= dead {
-        return [0.0, 0.0];
-    }
-    let k = ((l - dead) / (1.0 - dead)).min(1.0) / l;
-    [dx * k, dy * k]
-}
-
-/// Кнопки главного меню: (x, y, ширина, высота).
-/// 0 — играть, 1 — новый мир, 2 — выход.
-fn menu_buttons(w: f32, h: f32) -> [(f32, f32, f32, f32); 3] {
-    let bw = (w * 0.40).min(520.0).max(260.0);
-    let bh = (bw * 0.19).clamp(48.0, 92.0);
-    let gap = bh * 0.30;
-    let total = 3.0 * bh + 2.0 * gap;
-    let x = (w - bw) * 0.5;
-    let y0 = (h - total) * 0.5 + bh * 0.75;
-    [
-        (x, y0, bw, bh),
-        (x, y0 + bh + gap, bw, bh),
-        (x, y0 + 2.0 * (bh + gap), bw, bh),
-    ]
-}
-
-fn joystick_geom(w: f32, h: f32) -> ((f32, f32), f32) {
-    ((w * 0.16, h * 0.72), (h * 0.16).max(60.0))
-}
-
-fn build_ui(game: &Game, joy_center: (f32, f32), joy_active: bool, ui: &mut Ui) {
-    ui.clear();
-    let w = ui.w;
-    let h = ui.h;
-    let s = ui.scale;
-
-    // Прицел
-    let cx = w * 0.5;
-    let cy = h * 0.5;
-    let t = 2.0 * s;
-    let col = [1.0, 1.0, 1.0, 0.85];
-    ui.rect(cx - 11.0 * s, cy - t * 0.5, 22.0 * s, t, col);
-    ui.rect(cx - t * 0.5, cy - 11.0 * s, t, 22.0 * s, col);
-
-    // Хотбар
-    let (x0, y0, sw) = hud::hotbar_geom(w, h);
-    let bh = sw * 0.95;
-    for i in 0..hud::SLOTS {
-        let x = x0 + i as f32 * sw;
-        let sel = i == game.selected;
-        let bg = if sel { [0.16, 0.17, 0.20, 0.95] } else { [0.06, 0.07, 0.09, 0.70] };
-        ui.rect(x + 2.0, y0, sw - 4.0, bh, bg);
-        let block = game.hotbar[i].block;
-        let tile = blocks::face_tile(block, blocks::FACE_PY);
-        let uv = texgen::tile_uv(tile);
-        ui.rect_uv(
-            x + sw * 0.16,
-            y0 + bh * 0.13,
-            sw * 0.68,
-            sw * 0.68,
-            uv,
-            [1.0, 1.0, 1.0, 1.0],
-        );
-        if sel {
-            ui.frame(x + 2.0, y0, sw - 4.0, bh, 3.0 * s, [1.0, 0.85, 0.2, 1.0]);
-        }
-        if !game.creative && game.hotbar[i].count <= 0 {
-            ui.rect(x + 2.0, y0, sw - 4.0, bh, [0.0, 0.0, 0.0, 0.55]);
-        }
-    }
-
-    // Кнопки действий
-    let buttons = hud::action_buttons(w, h);
-    let ink = [1.0, 1.0, 1.0, 0.95];
-    for (i, (bx, by, bs)) in buttons.iter().enumerate() {
-        let (bx, by, bs) = (*bx, *by, *bs);
-        ui.circle(bx + bs * 0.5, by + bs * 0.5, bs * 0.5, [0.0, 0.0, 0.0, 0.40], 20);
-        ui.ring(bx + bs * 0.5, by + bs * 0.5, bs * 0.5, 2.0 * s, [1.0, 1.0, 1.0, 0.55], 20);
-        match i {
-            0 => {
-                // кирка: ручка + боёк
-                ui.rect(bx + bs * 0.46, by + bs * 0.30, 5.0 * s, bs * 0.46, ink);
-                ui.rect(bx + bs * 0.26, by + bs * 0.26, bs * 0.48, 5.0 * s, ink);
-                ui.rect(bx + bs * 0.24, by + bs * 0.30, 6.0 * s, bs * 0.16, ink);
-            }
-            1 => {
-                let uv2 = texgen::tile_uv(blocks::face_tile(blocks::STONE, blocks::FACE_PY));
-                ui.rect_uv(bx + bs * 0.26, by + bs * 0.26, bs * 0.48, bs * 0.48, uv2, [1.0, 1.0, 1.0, 1.0]);
-            }
-            2 => {
-                // прыжок: стрелка вверх
-                let ax = bx + bs * 0.5;
-                ui.tri(
-                    (ax, by + bs * 0.24),
-                    (ax - bs * 0.22, by + bs * 0.50),
-                    (ax + bs * 0.22, by + bs * 0.50),
-                    ink,
-                );
-                ui.rect(ax - 4.0 * s, by + bs * 0.46, 8.0 * s, bs * 0.24, ink);
-            }
-            _ => {
-                // пауза: две палочки
-                ui.rect(bx + bs * 0.30, by + bs * 0.26, 7.0 * s, bs * 0.48, ink);
-                ui.rect(bx + bs * 0.54, by + bs * 0.26, 7.0 * s, bs * 0.48, ink);
-            }
-        }
-    }
-
-    // Джойстик
-    let (def_center, jr) = joystick_geom(w, h);
-    let jc = if joy_active { joy_center } else { def_center };
-    ui.circle(jc.0, jc.1, jr, [1.0, 1.0, 1.0, 0.10], 26);
-    ui.ring(jc.0, jc.1, jr, 3.0 * s, [1.0, 1.0, 1.0, 0.32], 26);
-    let knob = (jc.0 + game.joy[0] * jr * 0.55, jc.1 + game.joy[1] * jr * 0.55);
-    ui.circle(knob.0, knob.1, jr * 0.26, [1.0, 1.0, 1.0, 0.55], 18);
-
-    // Пауза
-    if game.paused {
-        ui.rect(0.0, 0.0, w, h, [0.03, 0.05, 0.09, 0.62]);
-        let pw = (w * 0.42).min(460.0 * s);
-        let ph = pw * 0.46;
-        let px = w * 0.5 - pw * 0.5;
-        let py = h * 0.5 - ph * 0.5;
-        ui.rect(px, py, pw, ph, [0.09, 0.12, 0.16, 0.96]);
-        ui.frame(px, py, pw, ph, 2.0 * s, [0.35, 0.85, 0.45, 1.0]);
-        let r = ph * 0.16;
-        let mx = w * 0.5 - r * 0.45;
-        let my = h * 0.5 + ph * 0.10;
-        ui.tri(
-            (mx + r * 0.9, my),
-            (mx - r * 0.5, my - r * 0.9),
-            (mx - r * 0.5, my + r * 0.9),
-            [0.75, 0.95, 0.80, 1.0],
-        );
-        let ts = ph * 0.16;
-        let label = "PAUSED - TAP TO CONTINUE";
-        let tw = Ui::text_width(ts, label);
-        ui.text((w - tw) * 0.5, py + ph * 0.18, ts, label, [0.85, 0.92, 0.98, 0.95]);
-    }
-
-    // Отладка: fps, событий ввода, вектор джойстика, фокус окна
-    let focus = FOCUS.load(std::sync::atomic::Ordering::Relaxed);
-    let dbg = format!(
-        "FPS {:.0}  TOUCH {}  JOY {:.1},{:.1}  FOCUS {}",
-        game.fps, game.touch_events, game.joy[0], game.joy[1], focus
-    );
-    let ds = (11.0 * s).max(10.0);
-    ui.text(10.0 * s, 8.0 * s, ds, &dbg, [1.0, 1.0, 1.0, 0.55]);
-}
-
-/// Главное меню
-fn build_menu(ui: &mut Ui, touches: u32) {
-    ui.clear();
-    let w = ui.w;
-    let h = ui.h;
-    let s = ui.scale;
-
-    ui.rect(0.0, 0.0, w, h, [0.04, 0.07, 0.12, 0.70]);
-
-    let title = "RUSTCRAFT";
-    let size = (h * 0.15).min(w * 0.085).max(40.0);
-    let tw = Ui::text_width(size, title);
-    let tx = (w - tw) * 0.5;
-    let ty = h * 0.07;
-    // тень и текст
-    ui.text(tx + 3.0 * s, ty + 3.0 * s, size, title, [0.0, 0.0, 0.0, 0.45]);
-    ui.text(tx, ty, size, title, [0.98, 0.92, 0.70, 1.0]);
-
-    // Полоска блоков под заголовком
-    let tiles: [u8; 6] = [
-        blocks::GRASS,
-        blocks::DIRT,
-        blocks::STONE,
-        blocks::LOG,
-        blocks::LEAVES,
-        blocks::SAND,
-    ];
-    let ts = (h * 0.085).min(w * 0.06);
-    let gap = ts * 0.22;
-    let row_w = 6.0 * ts + 5.0 * gap;
-    let mut x = (w - row_w) * 0.5;
-    let y = ty + size + h * 0.035;
-    for b in tiles {
-        let uv = texgen::tile_uv(blocks::face_tile(b, blocks::FACE_PY));
-        ui.rect(x - 2.0 * s, y - 2.0 * s, ts + 4.0 * s, ts + 4.0 * s, [0.0, 0.0, 0.0, 0.55]);
-        ui.rect_uv(x, y, ts, ts, uv, [1.0, 1.0, 1.0, 1.0]);
-        x += ts + gap;
-    }
-
-    let buttons = menu_buttons(w, h);
-    let labels = ["PLAY", "NEW WORLD", "EXIT"];
-    for (i, &(bx, by, bw, bh)) in buttons.iter().enumerate() {
-        ui.rect(bx, by, bw, bh, [0.10, 0.12, 0.16, 0.94]);
-        ui.frame(bx, by, bw, bh, 2.0 * s, [0.45, 0.48, 0.54, 1.0]);
-        let label = labels[i];
-        let lsize = bh * 0.42;
-        let lw = Ui::text_width(lsize, label);
-        ui.text(
-            bx + (bw - lw) * 0.5,
-            by + (bh - lsize) * 0.5,
-            lsize,
-            label,
-            [0.95, 0.97, 1.0, 1.0],
-        );
-    }
-
-    let footer = format!("V{VERSION}   TOUCH {touches}");
-    let fs = (13.0 * s).max(11.0);
-    ui.text(14.0 * s, h - fs - 12.0 * s, fs, &footer, [0.80, 0.86, 0.92, 0.60]);
 }
 
 // ---------- Точки входа NativeActivity ----------
@@ -1114,9 +987,16 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
         quit_request: false,
         last: Instant::now(),
         look: None,
+        look_start: (0.0, 0.0),
+        look_t0: Instant::now(),
+        look_moved: 0.0,
         joy: None,
         joy_center: (0.0, 0.0),
         joy_radius: 80.0,
+        debug: false,
+        debug_taps: 0,
+        debug_t: Instant::now(),
+        autosave_t: Instant::now(),
         frames: 0,
         fps_t: Instant::now(),
     };
@@ -1191,25 +1071,16 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
                         FOCUS.load(std::sync::atomic::Ordering::Relaxed)
                     ));
                 }
-                // Один заход всегда: hasEvents() на части прошивок врёт,
-                // а getEvent при пустой очереди просто вернёт ошибку.
-                if poll_input() {
-                    // Ещё события — добираем, пока очередь готова
-                    for _ in 0..7 {
-                        if ALooper_pollOnce(
-                            0,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                        ) < 0
-                        {
-                            break;
-                        }
-                        if !poll_input() {
-                            break;
-                        }
-                    }
+                // Главное: пока looper говорит «ввод готов», событие точно есть,
+                // и getEvent не заблокируется. Раньше getEvent вызывался всегда,
+                // в том числе на пустой очереди — поток рендера вставал и экран
+                // переставал реагировать на касания.
+                if ident == LOOPER_ID_INPUT {
+                    poll_input(true);
                 }
+                // Страховка: если looper промолчал, но события уже в очереди,
+                // забираем их, не блокируясь (hasEvents > 0).
+                poll_input(false);
             }
 
             let mut alive = false;
@@ -1303,6 +1174,18 @@ static FOCUS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-
 unsafe extern "C" fn cb_focus(_a: *mut ANativeActivity, f: c_int) {
     FOCUS.store(f, std::sync::atomic::Ordering::Relaxed);
     logf(&format!("фокус окна: {f}"));
+    // Потеряли фокус — отпускаем все виртуальные кнопки, иначе персонаж
+    // продолжит бежать/прыгать после возврата в игру.
+    if f == 0 {
+        if let Ok(mut g) = APP.lock() {
+            if let Some(app) = g.as_mut() {
+                app.look = None;
+                app.joy = None;
+                app.game.joy = [0.0, 0.0];
+                app.game.jump_held = false;
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn cb_resume(_a: *mut ANativeActivity) {
@@ -1395,10 +1278,13 @@ unsafe extern "C" fn cb_destroy(_a: *mut ANativeActivity) {
     }
 }
 
-/// Забрать одно событие ввода из очереди.
-/// Вызывать только когда looper сообщил о готовности очереди (ALooper_pollOnce >= 0),
-/// иначе AInputQueue_getEvent заблокирует поток рендера.
-pub unsafe fn poll_input() -> bool {
+/// Забрать события из очереди ввода.
+///
+/// `force` — очередь уже признана готовой (looper вернул ident): тогда одно
+/// событие точно есть, и `AInputQueue_getEvent` не заблокируется. Без `force`
+/// читаем только при `hasEvents() > 0`: на пустой очереди `getEvent` умеет
+/// уснуть и остановить поток рендера — из-за этого экран «не нажимался».
+pub unsafe fn poll_input(force: bool) -> bool {
     let q = INPUT_QUEUE
         .lock()
         .ok()
@@ -1407,35 +1293,50 @@ pub unsafe fn poll_input() -> bool {
     if q.is_null() {
         return false;
     }
+    let mut got_any = false;
+    let mut first = force;
+    let mut count = 0;
     unsafe {
-        let mut ev: *mut AInputEvent = std::ptr::null_mut();
-        // 0 — успех, отрицательное — нет событий/ошибка
-        let r = AInputQueue_getEvent(q, &mut ev);
-        if r < 0 || ev.is_null() {
-            let f = GEV_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if f < 12 {
-                logf(&format!(
-                    "getEvent: r={r} has={}",
-                    AInputQueue_hasEvents(q)
-                ));
+        loop {
+            if !first && AInputQueue_hasEvents(q) <= 0 {
+                break;
             }
-            return false;
-        }
-        let mut handled = 0;
-        // Как в android_native_app_glue: сначала пред-диспетчеризация.
-        if AInputQueue_preDispatchEvent(q, ev) == 0 {
-            // Ошибка в обработке одного события не должна убивать поток рендера
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_event(ev))) {
-                Ok(h) => handled = h,
-                Err(_) => {
-                    logf("паника при обработке ввода (поймана)");
-                    handled = 1;
+            first = false;
+            let mut ev: *mut AInputEvent = std::ptr::null_mut();
+            // 0 — успех, отрицательное — нет событий/ошибка
+            let r = AInputQueue_getEvent(q, &mut ev);
+            if r < 0 || ev.is_null() {
+                let f = GEV_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if f < 12 {
+                    logf(&format!(
+                        "getEvent: r={r} has={}",
+                        AInputQueue_hasEvents(q)
+                    ));
+                }
+                break;
+            }
+            let mut handled = 0;
+            // Как в android_native_app_glue: сначала пред-диспетчеризация.
+            if AInputQueue_preDispatchEvent(q, ev) == 0 {
+                // Ошибка в обработке одного события не должна убивать поток рендера
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_event(ev))) {
+                    Ok(h) => handled = h,
+                    Err(_) => {
+                        logf("паника при обработке ввода (поймана)");
+                        handled = 1;
+                    }
                 }
             }
+            AInputQueue_finishEvent(q, ev, handled);
+            got_any = true;
+            count += 1;
+            // Не залипаем на одном кадре, если событий очень много.
+            if count >= 32 {
+                break;
+            }
         }
-        AInputQueue_finishEvent(q, ev, handled);
-        true
     }
+    got_any
 }
 
 /// Обработать одно событие. Возвращает 1, если событие поглощено.
@@ -1482,13 +1383,25 @@ unsafe fn handle_event(ev: *mut AInputEvent) -> c_int {
     0
 }
 
+/// Колбэк looper: пришли события ввода. Возвращаем 1 — не удалять fd.
+unsafe extern "C" fn input_ready(_fd: c_int, _events: c_int, _data: *mut c_void) -> c_int {
+    poll_input(true);
+    1
+}
+
 /// Прикрепить очередь ввода к looper текущего потока.
-/// Колбэк не передаём: по документации ALooper он вызывается только при
-/// ident == ALOOPER_POLL_CALLBACK (-2), а нам нужен обычный ident.
+/// Колбэк (как в android_native_app_glue) — самый совместимый путь:
+/// на части прошивок ident без колбэка не приходит вовсе.
 pub unsafe fn attach_input(q: *mut AInputQueue, looper: *mut ALooper) {
     if q.is_null() || looper.is_null() {
         return;
     }
-    AInputQueue_attachLooper(q, looper, LOOPER_ID_INPUT, None, std::ptr::null_mut());
+    AInputQueue_attachLooper(
+        q,
+        looper,
+        LOOPER_ID_INPUT,
+        Some(input_ready),
+        std::ptr::null_mut(),
+    );
     logf("очередь ввода прикреплена к looper рендера");
 }

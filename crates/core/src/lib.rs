@@ -8,6 +8,7 @@ pub mod player;
 pub mod raster;
 pub mod save;
 pub mod texgen;
+pub mod ui;
 pub mod world;
 
 use blocks::*;
@@ -309,34 +310,18 @@ impl Game {
     }
 }
 
-// ---------- Софтверный рендер для проверки ----------
+// ---------- Софтверный рендер (ПК и проверка кадра без GL) ----------
 
-pub fn render_soft(game: &mut Game, w: usize, h: usize) -> raster::Raster {
-    let mut r = raster::Raster::new(w, h);
+/// Нарисовать мир в уже готовый буфер (без перевыделения памяти).
+pub fn render_world_into(game: &mut Game, r: &mut raster::Raster) {
     let vp = game.view_proj();
-    let sky = {
-        let s = game.sky_color();
-        s
-    };
-    r.sky = sky;
+    r.sky = game.sky_color();
     r.fog_near = FOG_NEAR;
     r.fog_far = FOG_FAR;
     r.clear();
 
     let amb = game.ambient();
     let tint = V3::new(amb, amb, amb);
-
-    // Чанки с готовым мешем
-    struct TriSet<'a>(&'a Vec<f32>, bool);
-    let mut tris: Vec<TriSet> = Vec::new();
-    for c in game.world.chunks.values() {
-        if let Some(m) = &c.opaque_mesh {
-            tris.push(TriSet(m, false));
-        }
-        if let Some(m) = &c.alpha_mesh {
-            tris.push(TriSet(m, true));
-        }
-    }
 
     let tx = |p: [f32; 3]| -> [f32; 4] {
         [
@@ -347,29 +332,38 @@ pub fn render_soft(game: &mut Game, w: usize, h: usize) -> raster::Raster {
         ]
     };
 
-    for TriSet(m, transparent) in tris {
-        let mut i = 0;
-        while i + 8 * 3 <= m.len() {
-            let mut v = [[0f32; 3]; 3];
-            let mut uv = [[0f32; 2]; 3];
-            let mut li = [[0f32; 3]; 3];
-            for k in 0..3 {
-                let b = i + k * 8;
-                let p = [m[b], m[b + 1], m[b + 2]];
-                let c = tx(p);
-                // Передаём НЕподелённые clip-координаты: клиппинг и деление — в растеризаторе
-                v[k] = [c[0], c[1], c[3]];
-                uv[k] = [m[b + 3], m[b + 4]];
-                li[k] = [m[b + 5], m[b + 6], m[b + 7]];
+    // Сначала непрозрачные, затем вода/стекло — иначе прозрачность
+    // перекрывает то, что должно быть за ней.
+    for pass in 0..2 {
+        r.alpha_pass = pass == 1;
+        for c in game.world.chunks.values() {
+            let mesh = if pass == 0 { &c.opaque_mesh } else { &c.alpha_mesh };
+            let Some(m) = mesh else { continue };
+            let mut i = 0;
+            while i + 8 * 3 <= m.len() {
+                let mut v = [[0f32; 3]; 3];
+                let mut uv = [[0f32; 2]; 3];
+                let mut li = [[0f32; 3]; 3];
+                for k in 0..3 {
+                    let b = i + k * 8;
+                    let p = [m[b], m[b + 1], m[b + 2]];
+                    let c = tx(p);
+                    // Неподелённые clip-координаты: клиппинг и деление — в растеризаторе
+                    v[k] = [c[0], c[1], c[3]];
+                    uv[k] = [m[b + 3], m[b + 4]];
+                    li[k] = [m[b + 5], m[b + 6], m[b + 7]];
+                }
+                r.tri(v, uv, li, &game.atlas, tint);
+                i += 24;
             }
-            if transparent {
-                r.alpha_pass = true;
-            }
-            r.tri(v, uv, li, &game.atlas, tint);
-            r.alpha_pass = false;
-            i += 24;
         }
     }
+    r.alpha_pass = false;
+}
+
+pub fn render_soft(game: &mut Game, w: usize, h: usize) -> raster::Raster {
+    let mut r = raster::Raster::new(w, h);
+    render_world_into(game, &mut r);
     r
 }
 

@@ -1,0 +1,12 @@
+[package]
+name = "rustcraft-pc"
+version = "2.1.0"
+edition = "2021"
+description = "RustCraft для ПК: окно Win32 + программный рендер"
+
+[[bin]]
+name = "rustcraft"
+path = "src/main.rs"
+
+[dependencies]
+rustcraft-core = { path = "../core" }

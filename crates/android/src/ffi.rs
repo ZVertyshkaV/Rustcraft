@@ -22,7 +22,11 @@ pub type AAssetManager = c_void;
 pub struct ANativeActivityCallbacks {
     pub onStart: unsafe extern "C" fn(a: *mut ANativeActivity),
     pub onResume: unsafe extern "C" fn(a: *mut ANativeActivity),
-    pub onSaveInstanceState: unsafe extern "C" fn(a: *mut ANativeActivity, out: *mut usize),
+    pub onSaveInstanceState: unsafe extern "C" fn(
+        a: *mut ANativeActivity,
+        out: *mut *mut c_void,
+        size: *mut usize,
+    ),
     pub onPause: unsafe extern "C" fn(a: *mut ANativeActivity),
     pub onStop: unsafe extern "C" fn(a: *mut ANativeActivity),
     pub onDestroy: unsafe extern "C" fn(a: *mut ANativeActivity),
