@@ -396,6 +396,9 @@ impl App {
         self.prog_ui = 0;
         self.tex = 0;
         self.ui_vbo = 0;
+        // Флаг попытки сбрасываем: иначе после сворачивания/возврата
+        // init_gl больше не вызывается и экран остаётся чёрным.
+        self.tried_init = false;
         // Меши надо будет залить заново
         for (_, c) in self.game.world.chunks.iter_mut() {
             c.opaque_vbo = 0;
@@ -613,6 +616,18 @@ impl App {
         if self.window.is_null() || !self.ready {
             return;
         }
+        // Размер экрана нужен и для отрисовки, и для попаданий по кнопкам,
+        // а касания могут прийти раньше первого кадра — поэтому меряем здесь.
+        unsafe {
+            let sw = ANativeWindow_getWidth(self.window) as f32;
+            let sh = ANativeWindow_getHeight(self.window) as f32;
+            if sw >= 2.0 && sh >= 2.0 {
+                if (sw - self.game.screen_w).abs() > 0.5 || (sh - self.game.screen_h).abs() > 0.5 {
+                    self.game.set_size(sw, sh);
+                    logf(&format!("экран {sw:.0}x{sh:.0}"));
+                }
+            }
+        }
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
         self.last = now;
@@ -664,8 +679,24 @@ impl App {
     fn on_touch(&mut self, action: i32, pointers: &[(i32, f32, f32)]) {
         let (w, h) = (self.game.screen_w, self.game.screen_h);
         if w < 2.0 || h < 2.0 {
-            return;
+            // Касание пришло раньше первого кадра — размер ещё не известен.
+            // Берём его прямо из окна, чтобы тап не потерялся молча.
+            unsafe {
+                if !self.window.is_null() {
+                    let sw = ANativeWindow_getWidth(self.window) as f32;
+                    let sh = ANativeWindow_getHeight(self.window) as f32;
+                    if sw >= 2.0 && sh >= 2.0 {
+                        self.game.set_size(sw, sh);
+                    }
+                }
+            }
+            let (w2, h2) = (self.game.screen_w, self.game.screen_h);
+            if w2 < 2.0 || h2 < 2.0 {
+                logf("касание до готовности экрана — пропущено");
+                return;
+            }
         }
+        let (w, h) = (self.game.screen_w, self.game.screen_h);
         self.touches = self.touches.wrapping_add(1);
         self.game.touch_events = self.touches;
 
