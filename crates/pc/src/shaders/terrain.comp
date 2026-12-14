@@ -1,0 +1,132 @@
+//! Вычислительный шейдер рельефа — исходник GLSL для справки.
+//!
+//! Байткод собирается в `terrain_shader.rs` вручную, без `glslc`. Этот файл
+//! не компилируется при сборке: он нужен, чтобы человек мог прочитать
+//! алгоритм обычным текстом. Любая правка здесь обязана быть повторена
+//! в `terrain_shader.rs` — иначе шейдер и справка разойдутся.
+//!
+//! Математика один в один повторяет `crates/core/src/world.rs`:
+//! `hash2_u`, `value_noise`, `fbm`, `height_at_seed`, `cave_at`. Совпадение
+//! проверяет тест `рельеф_с_видеокарты_совпадает_с_процессором`.
+
+#version 450
+
+layout(local_size_x = 64) in;
+
+struct ColumnIn {
+    int x;
+    int z;
+    int pad0;
+    int pad1;
+};
+
+struct ColumnOut {
+    int height;
+    uint mask[8];
+};
+
+struct Params {
+    uint seed;
+    uint count;
+};
+
+layout(set = 0, binding = 0) readonly buffer InBuf { ColumnIn cols[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { ColumnOut outs[]; };
+layout(set = 0, binding = 2) readonly buffer ParBuf { Params par; };
+
+const uint CY = 256u;
+
+// Ядро хеша — точная копия `hash2_u`.
+float hash2_u(uint x, uint z, uint seed) {
+    uint h = (x * 0x27d4eb2du) ^ (z * 0x16574b1bu) ^ (seed * 0x9e3779b9u);
+    h ^= h >> 15;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return float(h & 0x00ffffffu) / 16777216.0;
+}
+
+// Хеш для float-координат сетки: заворот по модулю 2^31.
+float hash2_f(float x, float z, uint seed) {
+    // В Rust это `x as i64 & 0xFFFF_FFFF`, то есть усечение к нулю и
+    // отбрасывание знака. В SPIR-V то же самое: trunc, затем bitcast.
+    uint xi = uint(int(trunc(x)));
+    uint zi = uint(int(trunc(z)));
+    return hash2_u(xi, zi, seed);
+}
+
+float smoothstep01(float t) { return t * t * (3.0 - 2.0 * t); }
+
+float value_noise(float x, float z, uint seed) {
+    float x0 = floor(x);
+    float z0 = floor(z);
+    float fx = smoothstep01(x - x0);
+    float fz = smoothstep01(z - z0);
+    float a = hash2_f(x0, z0, seed);
+    float b = hash2_f(x0 + 1.0, z0, seed);
+    float c = hash2_f(x0, z0 + 1.0, seed);
+    float d = hash2_f(x0 + 1.0, z0 + 1.0, seed);
+    float ab = a + (b - a) * fx;
+    float cd = c + (d - c) * fx;
+    return ab + (cd - ab) * fz;
+}
+
+float fbm(float x, float z, uint seed, int octaves) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float norm = 0.0;
+    for (int i = 0; i < octaves; i++) {
+        sum += value_noise(x, z, seed + uint(i) * 7919u) * amp;
+        norm += amp;
+        amp *= 0.5;
+        x *= 2.0;
+        z *= 2.0;
+    }
+    return sum / norm;
+}
+
+int height_at_seed(int x, int z, uint seed) {
+    float fx = float(x);
+    float fz = float(z);
+    float base = fbm(fx * 0.012, fz * 0.012, seed, 4);
+    float hills = fbm(fx * 0.045, fz * 0.045, seed + 1000u, 3);
+    float ridge = fbm(fx * 0.0055, fz * 0.0055, seed + 2000u, 3);
+    float mountain = pow(max(ridge - 0.55, 0.0) * 2.6, 1.6);
+    float h = 22.0 + base * 20.0 + hills * 6.0 + mountain * 96.0;
+    return int(h);
+}
+
+bool cave_at(int wx, int wy, int wz, uint seed) {
+    float fx = float(wx);
+    float fy = float(wy) * 1.7;
+    float fz = float(wz);
+    float a = fbm(fx * 0.035, fz * 0.035 + fy * 0.02, seed + 4000u, 3);
+    float b = fbm(fz * 0.035 + fy * 0.03, fx * 0.03, seed + 5000u, 3);
+    float w = 0.06 + clamp(float(wy) / float(CY), 0.0, 1.0) * 0.08;
+    return abs(a - 0.5) < w && abs(b - 0.5) < w;
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= par.count) {
+        return;
+    }
+    int x = cols[gid].x;
+    int z = cols[gid].z;
+    int h = clamp(height_at_seed(x, z, par.seed), 2, int(CY) - 40);
+    uint mask[8];
+    for (int i = 0; i < 8; i++) {
+        mask[i] = 0u;
+    }
+    for (int y = 4; y < int(CY); y++) {
+        if (y < h - 4 && cave_at(x, y, z, par.seed)) {
+            mask[y / 32] |= (1u << uint(y % 32));
+        }
+    }
+    outs[gid].height = h;
+    for (int i = 0; i < 8; i++) {
+        outs[gid].mask[i] = mask[i];
+    }
+}
+

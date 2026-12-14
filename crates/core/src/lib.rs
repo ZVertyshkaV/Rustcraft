@@ -1,10 +1,15 @@
 //! RustCraft — воксельная игра в духе Minecraft на чистом Rust.
 
 pub mod blocks;
+pub mod city;
+pub mod entities;
+pub mod formula;
 pub mod hud;
+pub mod inventory;
 pub mod math;
 pub mod mesh;
 pub mod player;
+pub mod pool;
 pub mod raster;
 pub mod save;
 pub mod texgen;
@@ -19,14 +24,71 @@ use world::{World, CY};
 
 pub const SKY_DAY: V3 = V3::new(0.53, 0.79, 0.92);
 pub const SKY_NIGHT: V3 = V3::new(0.03, 0.04, 0.09);
-pub const FOG_NEAR: f32 = 44.0;
-pub const FOG_FAR: f32 = 104.0;
+/// Дальность прорисовки: туман начинает съедать картинку с этого расстояния.
+/// Раньше было 44 блока — мир обрывался в двух шагах и выглядел тесным.
+///
+/// Теперь это ПЕРЕМЕННАЯ, а не константа: дальность меняется клавишами
+/// `[` и `]` в игре. 10 000 блоков держать нельзя (это 313 чанков в
+/// каждую сторону — 200 тысяч чанков, игра умрёт мгновенно), поэтому
+/// предусмотрены ступени до разумного максимума, а не «пока не упадёт».
+pub static mut FOG_NEAR: f32 = 110.0;
+/// Шейдер считает дальность как near + near * 1.4, поэтому FOG_FAR = near * 2.4.
+pub static mut FOG_FAR: f32 = 264.0;
 
-#[derive(Clone, Copy)]
-pub struct HotbarSlot {
-    pub block: BlockId,
-    pub count: i32,
+/// Допустимые ступени дальности прорисовки, в блоках.
+pub const VIEW_STEPS: [f32; 6] = [110.0, 160.0, 220.0, 300.0, 400.0, 520.0];
+
+/// Текущая ступень дальности (индекс в `VIEW_STEPS`).
+pub static mut VIEW_STEP: usize = 0;
+
+/// Радиус прогрузки чанков, соответствующий текущей дальности.
+///
+/// Считается от `FOG_NEAR`: чанк = 32 блока, и туман должен съедать край
+/// мира РАНЬШЕ, чем закончатся загруженные чанки.
+pub fn view_chunks() -> i32 {
+    let fog = unsafe { FOG_NEAR };
+    // +2, а не +1: чанк на самой кромке успевает построиться ДО того, как
+    // игрок дойдёт до тумана. Иначе на краю экрана на секунду появлялась
+    // полоса пустоты — мир «догонял» игрока рывками.
+    ((fog / 32.0).ceil() as i32 + 2).clamp(4, 20)
 }
+
+/// Радиус, дальше которого чанки выгружаются.
+///
+/// Держим на два чанка больше радиуса прогрузки: если выгружать ровно на
+/// границе, мир будет мерцать — чанк на краю то появится, то исчезнет
+/// при каждом шаге туда-обратно.
+pub fn unload_chunks() -> i32 {
+    view_chunks() + 2
+}
+
+/// Сменить дальность прорисовки на `delta` ступеней.
+///
+/// Возвращает новое значение в блоках.
+pub fn cycle_view(delta: i32) -> f32 {
+    unsafe {
+        let n = VIEW_STEPS.len() as i32;
+        let i = ((VIEW_STEP as i32 + delta).rem_euclid(n)) as usize;
+        VIEW_STEP = i;
+        FOG_NEAR = VIEW_STEPS[i];
+        FOG_FAR = FOG_NEAR * 2.4;
+        FOG_NEAR
+    }
+}
+
+/// Текущая дальность тумана (безопасный доступ к изменяемой статике).
+pub fn fog_near() -> f32 {
+    unsafe { FOG_NEAR }
+}
+
+/// Текущая дальняя граница тумана.
+pub fn fog_far() -> f32 {
+    unsafe { FOG_FAR }
+}
+
+/// Радиус прогрузки чанков по умолчанию (7 чанков = 224 блока).
+/// Живое значение — `view_chunks()`, оно следует за дальностью прорисовки.
+pub const VIEW_CHUNKS: i32 = 7;
 
 pub struct Game {
     pub world: World,
@@ -36,11 +98,24 @@ pub struct Game {
     pub flying: bool,
     pub time: f32,
     pub hit: Option<RayHit>,
-    pub hotbar: [HotbarSlot; 12],
+    /// Быстрый доступ: 12 ячеек под рукой.
+    pub hotbar: inventory::Inventory,
+    /// Основной инвентарь: то, что не влезло в хотбар.
+    pub bag: inventory::Inventory,
+    /// Открыт ли экран инвентаря.
+    pub inv_open: bool,
+    /// Выбранная ячейка инвентаря (для перемещения предметов).
+    pub inv_pick: Option<usize>,
+    /// Блок под курсором в творческой палитре (для подсветки и подписи).
+    pub palette_hover: Option<u8>,
+    /// Позиции TNT, которые взорвутся в этом кадре.
+    /// Каждая — (точка, вид взрыва): обычный ТНТ или мега.
+    pub pending_tnt: Vec<(V3, entities::BombKind)>,
     pub ui: Ui,
     pub atlas: Vec<u8>,
     pub paused: bool,
     pub jump_held: bool,
+    pub sprint_held: bool,
     pub dig_held: f32,
     pub place_held: f32,
     pub joy: [f32; 2],
@@ -49,23 +124,61 @@ pub struct Game {
     pub touch_events: u32,
     pub message: String,
     pub message_t: f32,
+    /// Все сущности мира: человечки, взрывчатка, транспорт.
+    pub entities: entities::Entities,
+    /// Таймер подселения человечков.
+    pub npc_timer: f32,
+    /// Тряска камеры после взрыва, 0..1.
+    pub shake: f32,
     pub spawn: [f32; 3],
     pub screen_w: f32,
     pub screen_h: f32,
+    /// Открыта ли консоль математических функций.
+    pub console: bool,
+    /// То, что набрано в консоли.
+    pub input: String,
+    /// Последнее сообщение консоли (ошибка разбора или «готово»).
+    pub note: String,
+    pub note_t: f32,
+    /// Что делает последнее введённое выражение.
+    pub mode: formula::Mode,
+    /// Показывать ли предпросмотр: мир перестраивается после каждого Enter,
+    /// поэтому «живой» пересчёт включён отдельной кнопкой.
+    pub live: bool,
+    /// Чанки, которые ещё надо перестроить по новой формуле.
+    ///
+    /// Перестройка размазана по кадрам: строить 225 чанков за один вызов
+    /// — это несколько секунд заморозки. Очередь обходится по несколько
+    /// чанков за кадр, начиная с ближних к игроку.
+    formula_queue: std::collections::VecDeque<(i32, i32)>,
+    /// Какой рецепт сейчас подсвечен в списке консоли.
+    pub recipe_sel: usize,
 }
 
 const MAX_REACH: f32 = 6.0;
 
 impl Game {
     pub fn new(seed: u32) -> Game {
-        let world = World::new(seed);
+        Game::new_world(seed, world::GenKind::Terrain)
+    }
+
+    /// Новая игра в мире заданного вида.
+    pub fn new_world(seed: u32, kind: world::GenKind) -> Game {
+        let mut world = World::with_kind(seed, kind);
+        // Генерация чанков идёт в фоне: игра не должна замирать на
+        // десятки миллисекунд каждый раз, когда игрок делает шаг.
+        //
+        // Берём ПОЧТИ ВСЕ ядра. Раньше оставляли одно в запасе, но на
+        // 6-ядерном i5 это давало 5 потоков, и при прогрузке мира пул
+        // отставал — под ногами зияла дыра. Главный поток всё равно
+        // простаивает, ожидая видеокарту, так что запас не нужен.
+        let workers = pool::core_count().saturating_sub(1).max(1);
+        world.enable_pool(workers);
         let spawn = Player::spawn_for(&world);
         let player = Player::new(spawn);
         let atlas = texgen::build_atlas();
-        let mut hotbar = [HotbarSlot { block: GRASS, count: 0 }; 12];
-        for (i, b) in HOTBAR.iter().enumerate() {
-            hotbar[i] = HotbarSlot { block: *b, count: 64 };
-        }
+        let hotbar = inventory::Inventory::default_hotbar();
+        let bag = inventory::Inventory::new(24);
         let mut g = Game {
             world,
             player,
@@ -75,10 +188,16 @@ impl Game {
             time: 0.28,
             hit: None,
             hotbar,
+            bag,
+            inv_open: false,
+            inv_pick: None,
+            palette_hover: None,
+            pending_tnt: Vec::new(),
             ui: Ui::new(1280.0, 720.0),
             atlas,
             paused: false,
             jump_held: false,
+            sprint_held: false,
             dig_held: 0.0,
             place_held: 0.0,
             joy: [0.0, 0.0],
@@ -86,16 +205,50 @@ impl Game {
             touch_events: 0,
             message: String::new(),
             message_t: 0.0,
+            entities: entities::Entities::new(),
+            npc_timer: 0.0,
+            shake: 0.0,
             spawn,
             screen_w: 1280.0,
             screen_h: 720.0,
+            console: false,
+            input: String::new(),
+            note: String::new(),
+            note_t: 0.0,
+            mode: formula::Mode::Height,
+            live: false,
+            formula_queue: std::collections::VecDeque::new(),
+            recipe_sel: 0,
         };
         // Сначала грузим чанки, потом ищем поверхность для спавна
         g.world.ensure_around(g.spawn[0], g.spawn[2], 2);
+        // Стартовый квадрат нужен целиком: ждём, пока пул его соберёт.
+        g.wait_chunks();
         let spawn = Player::spawn_for(&g.world);
         g.player.pos = V3::new(spawn[0], spawn[1], spawn[2]);
-        g.world.ensure_around(g.player.pos.x, g.player.pos.z, 4);
+        g.world.ensure_around(g.player.pos.x, g.player.pos.z, view_chunks());
         g
+    }
+
+    /// Дождаться, пока пул отдаст все заказанные чанки.
+    ///
+    /// Нужно только в моменты, когда мир обязан быть готов целиком:
+    /// поиск точки спавна, смена мира, загрузка сохранения. В игровом
+    /// цикле это НЕ вызывается — там чанки подбираются по мере готовности.
+    fn wait_chunks(&mut self) {
+        // Предел в 4 секунды: если пул почему-то встал, лучше начать игру
+        // с недогруженным миром, чем зависнуть навсегда.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while self.world.in_flight() > 0 {
+            // Бюджет с запасом, но не `usize::MAX`: `drain` выделяет
+            // вектор под запрошенное число, и огромное значение валит
+            // программу с capacity overflow.
+            self.world.collect_ready(4096);
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     pub fn from_save(data: &[u8], seed: u32) -> Game {
@@ -105,16 +258,240 @@ impl Game {
         }
         let loaded = save::load(data, seed);
         g.world = loaded.world;
-        g.player.pos = V3::new(loaded.player_pos[0] + 0.5, loaded.player_pos[1] + 0.2, loaded.player_pos[2] + 0.5);
+        // Загруженный мир пришёл без пула — включаем заново, иначе новые
+        // чанки начнут строиться прямо в главном потоке.
+        let workers = pool::core_count().saturating_sub(1).max(1);
+        g.world.enable_pool(workers);
+        // Позиция в файле уже полная: не добавляем смещение, иначе игрок уезжает при каждом перезапуске.
+        g.player.pos = V3::new(loaded.player_pos[0], loaded.player_pos[1], loaded.player_pos[2]);
         g.player.yaw = loaded.yaw;
         g.player.pitch = loaded.pitch;
         g.spawn = loaded.player_pos;
-        g.world.ensure_around(g.player.pos.x, g.player.pos.z, 4);
+        // Время суток и содержимое сумки тоже восстанавливаем: без этого
+        // после перезапуска игра начиналась с утра, а собранные предметы
+        // исчезали — выглядело как обнуление прогресса.
+        g.time = loaded.time;
+        if !loaded.hotbar.is_empty() {
+            g.hotbar.restore(&loaded.hotbar);
+        }
+        if !loaded.bag.is_empty() {
+            g.bag.restore(&loaded.bag);
+        }
+        g.world.ensure_around(g.player.pos.x, g.player.pos.z, view_chunks());
+        g.wait_chunks();
         g
     }
 
     pub fn save_data(&self) -> Vec<u8> {
-        save::save(&self.world, &self.player)
+        let extras = save::Extras {
+            time: self.time,
+            hotbar: &self.hotbar.snapshot(),
+            bag: &self.bag.snapshot(),
+        };
+        save::save(&self.world, &self.player, &extras)
+    }
+
+    // ---------- Консоль формул ----------
+
+    /// Открыть консоль. Захват мыши выключает вызывающий код.
+    ///
+    /// Если поле ввода пустое, в него подставляется рецепт по типу мира:
+    /// пустая строка с подсказкой «введите выражение» ставила в тупик —
+    /// непонятно, что вообще можно написать.
+    pub fn open_console(&mut self) {
+        self.console = true;
+        self.note.clear();
+        self.note_t = 0.0;
+        if self.input.trim().is_empty() {
+            let r = self.default_recipe();
+            self.input = r.src.to_string();
+            self.mode = r.mode;
+            self.recipe_sel = self.default_recipe_index();
+        }
+        // Инвентарь и консоль одновременно не нужны: курсор уходит в консоль.
+        self.inv_open = false;
+        self.inv_pick = None;
+    }
+
+    /// Выбрать рецепт по номеру (стрелками или цифрой).
+    ///
+    /// Не применяет его: пользователь сначала смотрит, что подсвечено,
+    /// и только потом жмёт Enter. Применение по одному нажатию стрелки
+    /// перестраивало бы весь мир при каждом движении по списку.
+    pub fn console_select_recipe(&mut self, i: usize) {
+        let n = formula::RECIPES.len();
+        if n == 0 {
+            return;
+        }
+        self.recipe_sel = i % n;
+        let r = &formula::RECIPES[self.recipe_sel];
+        // Подсвеченный рецепт сразу попадает в поле ввода, но в мир
+        // не применяется — это и есть предпросмотр.
+        self.input = r.src.to_string();
+        self.mode = r.mode;
+        self.note = format!("{}: {}", r.name, r.about);
+        self.note_t = 2.0;
+    }
+
+    /// Сдвинуть выбор по списку рецептов.
+    pub fn console_step_recipe(&mut self, delta: i32) {
+        let n = formula::RECIPES.len() as i32;
+        if n == 0 {
+            return;
+        }
+        let cur = self.recipe_sel as i32;
+        let next = ((cur + delta) % n + n) % n;
+        self.console_select_recipe(next as usize);
+    }
+
+    /// Номер рецепта, подходящего текущему миру.
+    pub fn default_recipe_index(&self) -> usize {
+        match self.world.gen {
+            world::GenKind::City => 2, // ПЛАТО
+            _ => 0,                    // ВОЛНЫ
+        }
+    }
+
+    pub fn close_console(&mut self) {
+        self.console = false;
+        self.note_t = 0.0;
+    }
+
+    /// Ввод символа в консоль.
+    pub fn console_char(&mut self, c: char) {
+        if self.input.chars().count() < 72 {
+            self.input.push(c);
+        }
+    }
+
+    /// Удалить последний символ.
+    pub fn console_backspace(&mut self) {
+        self.input.pop();
+    }
+
+    /// Применить набранное выражение ко всем прогруженным чанкам.
+    ///
+    /// Возвращает true, если выражение разобралось и мир перестроен.
+    pub fn console_apply(&mut self) -> bool {
+        let src = self.input.trim().to_string();
+        self.console_apply_src(&src)
+    }
+
+    /// Применить готовое выражение (не из поля ввода).
+    ///
+    /// Отдельный вход нужен для меню рецептов: там формулу выбирают
+    /// из списка, и она не должна проходить через строку ввода —
+    /// иначе набранное вручную затиралось бы при каждом клике по списку.
+    pub fn console_apply_src(&mut self, src: &str) -> bool {
+        let src = src.trim().to_string();
+        if src.is_empty() {
+            // Пустая строка — вернуть обычную генерацию мира.
+            self.world.formula = None;
+            self.formula_queue.clear();
+            // Мало убрать формулу: уже построенные чанки оставались в том
+            // виде, в каком их нарисовало выражение, и мир не менялся —
+            // выглядело так, будто снятие формулы не работает.
+            let n = self.world.rebuild_plain_all();
+            self.note = format!("Формула снята — обычный мир ({n} чанков)");
+            self.note_t = 3.0;
+            self.world
+                .ensure_around(self.player.pos.x, self.player.pos.z, view_chunks());
+            return true;
+        }
+        match formula::parse(&src) {
+            Ok(expr) => {
+                self.world.formula = Some((expr.clone(), self.mode));
+                // Перестройка идёт порциями в `formula_step`, а не разом:
+                // мгновенная перестройка всех чанков подвешивала игру на
+                // несколько секунд, и FPS проваливался к 30.
+                self.formula_queue = self
+                    .world
+                    .chunk_keys_by_distance(self.player.pos.x, self.player.pos.z)
+                    .into();
+                self.note = format!(
+                    "Применяю: {} чанков, режим {}",
+                    self.formula_queue.len(),
+                    self.mode.name()
+                );
+                self.note_t = 3.0;
+                true
+            }
+            Err(e) => {
+                self.note = format!("Ошибка: {}", e);
+                self.note_t = 5.0;
+                false
+            }
+        }
+    }
+
+    /// Взять рецепт из списка: применить его выражение в его же режиме.
+    ///
+    /// Режим меняем до применения, потому что рецепт «горы» имеет смысл
+    /// только как высота, а «пещеры» — только как плотность.
+    pub fn console_use_recipe(&mut self, i: usize) -> bool {
+        let Some(r) = formula::RECIPES.get(i) else {
+            return false;
+        };
+        self.mode = r.mode;
+        self.input = r.src.to_string();
+        self.console_apply_src(r.src)
+    }
+
+    /// Сменить режим применения формулы по кругу.
+    pub fn console_cycle_mode(&mut self) {
+        self.mode = self.mode.next();
+        // Если формула уже действует — сразу пересчитываем в новом режиме.
+        if let Some((expr, _)) = self.world.formula.clone() {
+            self.world.formula = Some((expr.clone(), self.mode));
+            formula::rebuild_all(&mut self.world, &expr, self.mode, self.time);
+            self.note = format!("РЕЖИМ: {}", self.mode.name());
+            self.note_t = 2.0;
+        }
+    }
+
+    /// Переключить мир: лес ↔ город. Мир пересоздаётся целиком.
+    pub fn switch_world(&mut self, kind: world::GenKind, seed: u32) {
+        let mut world = World::with_kind(seed, kind);
+        // Старый пул не переиспользуем: его потоки всё ещё доделывают
+        // чанки прошлого мира, и они нам не нужны.
+        let workers = pool::core_count().saturating_sub(1).max(1);
+        world.enable_pool(workers);
+        self.world = world;
+        // ПОРЯДОК ВАЖЕН. Раньше спавн искали ДО загрузки чанков: `spawn_for`
+        // читал пустой мир, не находил под ногами опоры и ставил игрока на
+        // предельную высоту. Он оказывался в воздухе над недогруженным
+        // миром, падал, а камера смотрела вниз — это и было «мир
+        // переворачивается» при нажатии G.
+        //
+        // Теперь сначала грузим чанки, потом ищем поверхность.
+        //
+        // Второй баг того же места: `wait_chunks` ограничен 4 секундами, и
+        // при медленном пуле под ногами оказывалась НЕДОГРУЖЕННАЯ земля.
+        // `World::get` для незагруженного города отдаёт камень до уровня 20,
+        // но для формулы ответа у него нет — он честно возвращает воздух, и
+        // игрок снова появлялся в воздухе. Теперь точку спавна дополнительно
+        // проверяем ПОСЛЕ полной прогрузки окрестностей.
+        let sp = self.world.spawn;
+        self.world.ensure_around(sp[0], sp[2], view_chunks());
+        self.wait_chunks();
+        let mut sp = Player::spawn_for(&self.world);
+        if self.world.gen == world::GenKind::City {
+            // В городе гарантируем опору: ставим над самой высокой
+            // непрозрачной точкой колонки, чтобы игрок не оказался внутри
+            // крыши или стены.
+            let ground = self.world.column_top(sp[0] as i32, sp[2] as i32);
+            sp[1] = (ground + 2) as f32;
+        }
+        self.player.pos = math::V3::new(sp[0], sp[1], sp[2]);
+        self.player.vel = math::V3::new(0.0, 0.0, 0.0);
+        self.player.yaw = 0.0;
+        self.player.pitch = 0.0;
+        self.spawn = sp;
+        self.world
+            .ensure_around(self.player.pos.x, self.player.pos.z, view_chunks());
+        self.wait_chunks();
+        self.message = format!("МИР: {}", kind.name());
+        self.message_t = 3.0;
     }
 
     // ---------- Время суток ----------
@@ -139,7 +516,7 @@ impl Game {
     // ---------- Действия ----------
 
     pub fn selected_block(&self) -> BlockId {
-        self.hotbar[self.selected.min(11)].block
+        self.hotbar.get(self.selected.min(11)).block
     }
 
     pub fn dig(&mut self) {
@@ -151,6 +528,21 @@ impl Game {
         if b == BEDROCK {
             return;
         }
+        // Ударили ТНТ — оно взрывается. Мега-ТНТ — вдвое сильнее.
+        if b == TNT || b == TNT_BIG {
+            let kind = if b == TNT_BIG {
+                entities::BombKind::Nuke
+            } else {
+                entities::BombKind::Tnt
+            };
+            let _ = kind;
+            self.pending_tnt
+                .push((V3::new(h.x as f32 + 0.5, h.y as f32 + 0.5, h.z as f32 + 0.5), kind));
+            self.world.set(h.x, h.y, h.z, AIR);
+            self.world.rebuild_around(h.x, h.y, h.z);
+            self.flash("ТНТ подожжено!");
+            return;
+        }
         self.world.set(h.x, h.y, h.z, AIR);
         self.world.rebuild_around(h.x, h.y, h.z);
         if !self.creative {
@@ -159,18 +551,16 @@ impl Game {
     }
 
     fn give(&mut self, b: BlockId) {
-        for slot in self.hotbar.iter_mut() {
-            if slot.block == b && slot.count > 0 {
-                slot.count += 1;
-                return;
-            }
+        // Сначала хотбар — он на виду и им пользуются чаще. Что не влезло,
+        // отправляем в мешок. Раньше мешок не заполнялся вообще: при полном
+        // хотбаре добытый блок просто исчезал, хотя место в мешке было.
+        let rest = self.hotbar.add(b, 1);
+        if rest == 0 {
+            return;
         }
-        for slot in self.hotbar.iter_mut() {
-            if slot.count == 0 {
-                slot.block = b;
-                slot.count = 1;
-                return;
-            }
+        let left = self.bag.add(b, rest);
+        if left > 0 {
+            self.flash("Инвентарь полон");
         }
     }
 
@@ -190,13 +580,13 @@ impl Game {
             return;
         }
         let b = self.selected_block();
-        if !self.creative && self.hotbar[self.selected.min(11)].count <= 0 {
+        if !self.creative && self.hotbar.get(self.selected.min(11)).count <= 0 {
             return;
         }
         self.world.set(x, y, z, b);
         self.world.rebuild_around(x, y, z);
         if !self.creative {
-            self.hotbar[self.selected.min(11)].count -= 1;
+            self.hotbar.take(self.selected.min(11), 1);
         }
     }
 
@@ -204,6 +594,29 @@ impl Game {
         self.message.clear();
         self.message.push_str(msg);
         self.message_t = 1.8;
+    }
+
+    /// Открыть или закрыть консоль формул.
+    ///
+    /// Оставлено для удобства: и открытие, и закрытие идут через
+    /// `open_console`/`close_console`, чтобы подстановка рецепта
+    /// жила в одном месте.
+    pub fn toggle_console(&mut self) {
+        if self.console {
+            self.close_console();
+        } else {
+            self.open_console();
+        }
+    }
+
+    /// Какой рецепт подставить для текущего мира.
+    fn default_recipe(&self) -> &'static formula::Recipe {
+        // Город лучше держать ровным, иначе дома повисают над ямами,
+        // а лес — с рельефом, ради которого он и существует.
+        // Номер выбранного рецепта живёт в `default_recipe_index`,
+        // чтобы список и поле ввода не разъезжались.
+        let i = self.default_recipe_index().min(formula::RECIPES.len() - 1);
+        &formula::RECIPES[i]
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -220,15 +633,15 @@ impl Game {
         }
 
         let wish = [self.joy[0], self.joy[1]];
-        let sprint = wish[0] * wish[0] + wish[1] * wish[1] > 0.85;
+        let sprint = self.sprint_held;
         let jump = self.jump_held;
         if self.flying {
             let speed = 11.0;
             let s = self.player.yaw.sin();
             let c = self.player.yaw.cos();
             // «Вперёд» — в сторону взгляда, то есть в −Z при yaw = 0.
-            let mvx = (wish[0] * c + wish[1] * s) * speed;
-            let mvz = (wish[0] * s - wish[1] * c) * speed;
+            let mvx = (wish[0] * c - wish[1] * s) * speed;
+            let mvz = (-wish[0] * s - wish[1] * c) * speed;
             self.player.pos.x += mvx * dt;
             self.player.pos.z += mvz * dt;
             if self.jump_held {
@@ -242,6 +655,12 @@ impl Game {
 
         self.hit = raycast(&self.world, self.player.eye(), self.player.dir(), MAX_REACH);
 
+        // Автоповтор копания и установки по удержанию.
+        //
+        // Флаги `dig_held`/`place_held` выставляет вызывающий код по
+        // фактическому состоянию кнопок мыши. Раньше отсчёт шёл внутри
+        // `press_dig`, и таймер перезапускал сам себя — блоки ломались
+        // и ставились даже при отпущенной кнопке.
         if self.dig_held > 0.0 {
             self.dig_held -= dt;
             if self.dig_held <= 0.0 {
@@ -257,19 +676,146 @@ impl Game {
             }
         }
 
-        if self.world.chunks.len() < 260 {
-            self.world.ensure_around(self.player.pos.x, self.player.pos.z, 4);
+        self.world.ensure_around(self.player.pos.x, self.player.pos.z, view_chunks());
+        // Подбираем готовые чанки из пула. Бюджет — чтобы не было рывка:
+        // за кадр вставляем не больше горстки чанков.
+        //
+        // Раньше стояло 6, а при ходьбе игрок пересекает границу чанка
+        // несколько раз в секунду, и каждый раз заказывается полоса новых.
+        // Очередь готовых росла быстрее, чем разбиралась, и чанки «доезжали»
+        // с задержкой в полсекунды — позади игрока появлялись дыры.
+        self.world.collect_ready(24);
+        // Готовые рельефы с видеокарты — туда же. Шейдер считает их быстро,
+        // поэтому вставляем сразу: слой должен появляться без задержки.
+        self.world.collect_gpu_ready(16);
+        self.world
+            .unload_far(self.player.pos.x, self.player.pos.z, unload_chunks());
+
+        // ---------- Сущности ----------
+        // Взрывы считаются здесь: `Entities::update` не имеет права трогать
+        // `World` (заимствование), поэтому она возвращает список сработавших
+        // зарядов, а блоки выбиваем уже тут.
+        let booms = self.entities.update(&self.world, self.player.pos, dt);
+        for (at, kind) in booms {
+            let removed = entities::explode(&mut self.world, at, kind);
+            // Тряска камеры — по силе заряда: ядерка должна чувствоваться.
+            let power = kind.radius() / 16.0;
+            self.shake = self.shake.max(power.clamp(0.15, 1.0) * 0.9);
+            self.message = format!("Взрыв: {} ({} блоков)", kind.name(), removed);
+            self.message_t = 2.0;
         }
+
+        // ---------- Блоки-взрывчатка ----------
+        // TNT, поставленный игроком, взрывается, если его ударить (сломать).
+        // Проверяем: в мире появилась вспышка от `break_block` — там
+        // вызывается `ignite_tnt`, и в этой очереди лежат взрывы.
+        let block_booms: Vec<(V3, entities::BombKind)> = self.pending_tnt.drain(..).collect();
+        for (at, kind) in block_booms {
+            let removed = entities::explode(&mut self.world, at, kind);
+            self.shake = self.shake.max(0.5);
+            self.message = format!("БУМ! ({} блоков)", removed);
+            self.message_t = 2.0;
+        }
+        if self.shake > 0.0 {
+            self.shake = (self.shake - dt * 1.8).max(0.0);
+        }
+        // Далёкие сущности не нужны: они жрут память и кадр.
+        self.entities.cull(self.player.pos, view_chunks() as f32 * 32.0 + 64.0);
+        // Человечки сами подселяются в город: без этого пустой город так и
+        // оставался бы пустым.
+        self.maybe_spawn_npcs();
+    }
+
+    /// Подселить человечков, если их мало.
+    ///
+    /// Спавним не каждый кадр, а порциями: толпа из сотни NPC, появившаяся
+    /// разом, за один кадр выест память. Только в городе — в лесу они ни к
+    /// чему.
+    fn maybe_spawn_npcs(&mut self) {
+        if self.world.gen != world::GenKind::City {
+            return;
+        }
+        const MAX_NPC: usize = 24;
+        if self.entities.count_npc() >= MAX_NPC {
+            return;
+        }
+        // Один человечек за кадр, но не чаще, чем раз в 0.7 секунды.
+        if self.npc_timer > 0.0 {
+            self.npc_timer -= 0.05;
+            return;
+        }
+        self.npc_timer = 0.7;
+        // Точка вокруг игрока на расстоянии 12..40 блоков.
+        let a = self.time * 97.0 + self.player.pos.x * 0.31;
+        let r = 12.0 + (a.sin().abs() * 28.0);
+        let x = self.player.pos.x + a.cos() * r;
+        let z = self.player.pos.z + a.sin() * r;
+        let ground = self.world.column_top(x as i32, z as i32);
+        self.entities
+            .spawn_npc(V3::new(x, (ground + 1) as f32, z));
     }
 
     pub fn press_dig(&mut self) {
         self.dig();
-        self.dig_held = 0.30;
+        // Раньше здесь ставился `dig_held = 0.30`, и это давало баг
+        // «рука ломает блок всегда»: `update` отсчитывал таймер, при нуле
+        // копал ещё раз и СНОВА ставил 0.18. Таймер сам себя подкармливал,
+        // остановить его можно было только клавишей, а не отпусканием мыши.
+        // Теперь удержание определяется положением кнопки мыши, а не таймером.
+        self.dig_held = 0.0;
+    }
+
+    /// Переключить вид взрывчатки. Возвращает имя нового вида.
+    pub fn cycle_bomb(&mut self) -> &'static str {
+        self.entities.cycle_bomb()
+    }
+
+    /// Переключить вид транспорта. Возвращает имя.
+    pub fn cycle_vehicle(&mut self) -> &'static str {
+        self.entities.cycle_vehicle()
+    }
+
+    /// Бросить выбранную взрывчатку вперёд по взгляду.
+    ///
+    /// Заряд рождается чуть впереди глаз, иначе он сразу попадает внутрь
+    /// блока, на котором стоит игрок, и гасит скорость о стену.
+    pub fn throw_bomb(&mut self) -> String {
+        let dir = self.player.dir();
+        let eye = self.player.eye();
+        let from = V3::new(
+            eye.x + dir.x * 0.8,
+            eye.y + dir.y * 0.8,
+            eye.z + dir.z * 0.8,
+        );
+        let kind = self.entities.bomb_kind();
+        self.entities.throw_bomb(from, dir, kind);
+        format!("Брошено: {}", kind.name())
+    }
+
+    /// Поставить выбранный транспорт перед игроком.
+    pub fn place_vehicle(&mut self) -> String {
+        let dir = self.player.dir();
+        let p = self.player.pos;
+        let at = V3::new(p.x + dir.x * 3.0, p.y + 0.5, p.z + dir.z * 3.0);
+        let kind = self.entities.vehicle_kind();
+        self.entities.spawn_vehicle(at, kind);
+        format!("Поставлено: {}", kind.name())
+    }
+
+    /// Позвать человечка рядом с игроком.
+    pub fn spawn_npc_near(&mut self) {
+        let p = self.player.pos;
+        let ground = self.world.column_top((p.x + 2.0) as i32, p.z as i32);
+        self.entities
+            .spawn_npc(V3::new(p.x + 2.0, (ground + 1) as f32, p.z));
+        self.message = "Человечек пришёл".into();
+        self.message_t = 1.5;
     }
 
     pub fn press_place(&mut self) {
         self.place();
-        self.place_held = 0.30;
+        // То же самое: таймер держал установку блоков после отпускания.
+        self.place_held = 0.0;
     }
 
     pub fn touch_look(&mut self, dx: f32, dy: f32) {
@@ -279,6 +825,9 @@ impl Game {
     }
 
     pub fn set_size(&mut self, w: f32, h: f32) {
+        if self.screen_w == w && self.screen_h == h {
+            return;
+        }
         self.screen_w = w;
         self.screen_h = h;
         self.ui = Ui::new(w, h);
@@ -292,6 +841,10 @@ impl Game {
     }
 
     pub fn rebuild_dirty(&mut self) {
+        // Перестройка по формуле идёт первой: пока она не дошла до чанка,
+        // тот помечен `dirty`, и без очереди меши строились бы по старым
+        // блокам — мир показывал прошлую формулу.
+        self.formula_step(2);
         let keys: Vec<(i32, i32)> = self
             .world
             .chunks
@@ -306,8 +859,68 @@ impl Game {
                 c.opaque_mesh = Some(op);
                 c.alpha_mesh = Some(al);
                 c.dirty = false;
+                c.mesh_ver = c.mesh_ver.wrapping_add(1);
             }
         }
+    }
+
+    /// Продвинуть перестройку мира по формуле на `budget` чанков.
+    ///
+    /// Вызывается каждый кадр. Когда очередь опустеет, игрока ставим на
+    /// новую поверхность: иначе он окажется замурован в горе или повиснет
+    /// в воздухе после смены рельефа.
+    pub fn formula_step(&mut self, budget: usize) {
+        if self.formula_queue.is_empty() {
+            return;
+        }
+        let Some((expr, mode)) = self.world.formula.clone() else {
+            // Формулу сняли, пока очередь не дошла до конца.
+            self.formula_queue.clear();
+            return;
+        };
+        let n = budget.min(self.formula_queue.len());
+        // Очередь — `VecDeque`, а не `Vec`: раньше здесь стоял
+        // `self.formula_queue.remove(0)`, который сдвигает ВСЕ оставшиеся
+        // элементы на каждом шаге. При нескольких сотнях чанков это давало
+        // заметные рывки в кадре.
+        for _ in 0..n {
+            let Some((cx, cz)) = self.formula_queue.pop_front() else {
+                break;
+            };
+            formula::rebuild_chunk(&mut self.world, &expr, mode, cx, cz, self.time);
+        }
+        if self.formula_queue.is_empty() {
+            // Игрока НЕ телепортируем к спавну: раньше после каждой формулы
+            // он оказывался в точке старта мира, даже если стоял за тысячу
+            // блоков. Ставим его на новую поверхность прямо под текущей
+            // позицией, сохраняя X и Z.
+            let (px, pz) = (self.player.pos.x, self.player.pos.z);
+            let ground = self.world.column_top(px.floor() as i32, pz.floor() as i32);
+            let y = (ground as f32 + 2.2).clamp(1.0, (CY - 2) as f32);
+            self.player.pos = math::V3::new(px, y, pz);
+            self.player.vel = math::V3::new(0.0, 0.0, 0.0);
+            // Правки из старого мира под формулой бессмысленны: игрок мог
+            // выкопать яму в обычном рельефе, а теперь здесь другая форма.
+            // Если их оставить, при следующей загрузке чанк вернётся с
+            // дырами в произвольных местах — снова «рваный» мир.
+            self.world.saved_edits.clear();
+            self.note = format!("Готово, режим: {}", mode.name());
+            self.note_t = 3.0;
+        }
+    }
+
+    /// Сколько чанков ещё ждёт перестройки.
+    pub fn formula_pending(&self) -> usize {
+        self.formula_queue.len()
+    }
+
+    /// Есть ли что перестраивать прямо сейчас.
+    ///
+    /// Нужен главному циклу: без этой проверки `rebuild_dirty` вызывался
+    /// в цикле все 6 мс подряд, даже когда очередь была пуста, и кадр
+    /// тратился впустую.
+    pub fn has_dirty(&self) -> bool {
+        !self.formula_queue.is_empty() || self.world.chunks.values().any(|c| c.dirty)
     }
 }
 
@@ -317,8 +930,10 @@ impl Game {
 pub fn render_world_into(game: &mut Game, r: &mut raster::Raster) {
     let vp = game.view_proj();
     r.sky = game.sky_color();
-    r.fog_near = FOG_NEAR;
-    r.fog_far = FOG_FAR;
+    // Дальность читаем через безопасные функции: `FOG_NEAR`/`FOG_FAR` —
+    // изменяемые статические переменные (их крутит игрок клавишами).
+    r.fog_near = fog_near();
+    r.fog_far = fog_far();
     r.clear();
 
     let amb = game.ambient();
@@ -362,14 +977,208 @@ pub fn render_world_into(game: &mut Game, r: &mut raster::Raster) {
     r.alpha_pass = false;
 }
 
+/// Нарисовать сущности поверх мира (софтверный путь).
+///
+/// Сущности рисуются билбордами: плоский прямоугольник, всегда
+/// повёрнутый к камере. Это стандартный приём в воксельных играх — модель
+/// из кубов стоила бы десятки тысяч треугольников на кадр, а спрайт
+/// несколько сотен пикселей.
+pub fn render_entities_into(game: &Game, r: &mut raster::Raster) {
+    let vp = game.view_proj();
+    let (sw, sh) = (r.w as f32, r.h as f32);
+
+    // Проекция точки мира в экран. Возвращает (x, y, глубина) или None,
+    // если точка за камерой.
+    let project = |p: V3| -> Option<(f32, f32, f32)> {
+        let x = vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12];
+        let y = vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13];
+        let w = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
+        if w <= 0.08 {
+            return None;
+        }
+        let inv = 1.0 / w;
+        Some(((x * inv * 0.5 + 0.5) * sw, (1.0 - (y * inv * 0.5 + 0.5)) * sh, w))
+    };
+
+    // Размер спрайта в пикселях зависит от расстояния: 1 блок мира —
+    // это `sh / (2 * w * tan(fov/2))` пикселей.
+    let px_per_block = |depth: f32| sh / (2.0 * depth * (35f32.to_radians()).tan());
+
+    for e in &game.entities.list {
+        match e {
+            entities::Entity::Npc(n) => {
+                // Человечек: голова отдельно от тела, чтобы фигурка читалась.
+                let feet = V3::new(n.pos.x, n.pos.y, n.pos.z);
+                let Some((sx, sy, d)) = project(feet) else {
+                    continue;
+                };
+                let s = px_per_block(d);
+                let body = V3::new(0.22, 0.42, 0.78);
+                let head = V3::new(0.95, 0.78, 0.60);
+                let dark = V3::new(0.05, 0.05, 0.08);
+                r.sprite(sx, sy - s * 0.55, s * 0.26, s * 0.55, body, d, Some(dark));
+                r.sprite(sx, sy - s * 1.35, s * 0.20, s * 0.20, head, d, Some(dark));
+            }
+            entities::Entity::Bomb(b) => {
+                let Some((sx, sy, d)) = project(b.pos) else {
+                    continue;
+                };
+                let s = px_per_block(d);
+                // Цвет по виду заряда — игрок сразу видит, что рванёт.
+                let col = match b.kind {
+                    entities::BombKind::Tnt => V3::new(0.75, 0.18, 0.12),
+                    entities::BombKind::Barrel => V3::new(0.55, 0.35, 0.15),
+                    entities::BombKind::Cluster => V3::new(0.85, 0.65, 0.10),
+                    entities::BombKind::Thermite => V3::new(0.95, 0.95, 0.98),
+                    entities::BombKind::Nuke => V3::new(0.30, 0.90, 0.30),
+                };
+                // Мигание перед взрывом: чем ближе, тем быстрее.
+                let blink = ((b.fuse * 8.0).sin() > 0.0) as u8;
+                let c = if blink == 1 && b.fuse < 1.0 {
+                    V3::new(1.0, 0.95, 0.4)
+                } else {
+                    col
+                };
+                r.sprite(sx, sy - s * 0.2, s * 0.18, s * 0.18, c, d, Some(V3::new(0.05, 0.05, 0.05)));
+            }
+            entities::Entity::Vehicle(v) => {
+                let Some((sx, sy, d)) = project(v.pos) else {
+                    continue;
+                };
+                let s = px_per_block(d);
+                let (hw, hh) = v.kind.size();
+                let col = match v.kind {
+                    entities::VehicleKind::Car => V3::new(0.80, 0.20, 0.20),
+                    entities::VehicleKind::Truck => V3::new(0.25, 0.45, 0.85),
+                    entities::VehicleKind::Tank => V3::new(0.30, 0.42, 0.22),
+                };
+                let dark = V3::new(0.06, 0.06, 0.06);
+                r.sprite(
+                    sx,
+                    sy - s * hh * 0.5,
+                    s * hw,
+                    s * hh * 0.5,
+                    col,
+                    d,
+                    Some(dark),
+                );
+                // У танка — ствол: короткая линия в сторону взгляда.
+                if v.kind == entities::VehicleKind::Tank {
+                    let barrel = V3::new(
+                        v.pos.x + v.yaw.cos() * 1.6,
+                        v.pos.y + hh * 0.7,
+                        v.pos.z + v.yaw.sin() * 1.6,
+                    );
+                    if let Some((bx, by, bd)) = project(barrel) {
+                        let bs = px_per_block(bd);
+                        r.sprite(bx, by, bs * 0.08, bs * 0.08, dark, bd, None);
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn render_soft(game: &mut Game, w: usize, h: usize) -> raster::Raster {
     let mut r = raster::Raster::new(w, h);
     render_world_into(game, &mut r);
+    render_entities_into(game, &mut r);
     r
 }
 
+/// Собрать вершины сущностей для видеокарты.
+///
+/// Формат вершины тот же, что у интерфейса: `x, y, u, v, r, g, b, a` —
+/// восемь чисел на вершину. Позиции в пикселях экрана, поэтому сущности
+/// рисуются тем же конвейером, что и надписи, но ДО них: мир → сущности →
+/// интерфейс.
+///
+/// Раньше сущности существовали только в софтверном рендере, и на Vulkan
+/// человечки и машины были невидимы — их просто не было в кадре.
+pub fn entity_verts_into(game: &Game, out: &mut Vec<f32>, sw: f32, sh: f32) {
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
+    }
+    let vp = game.view_proj();
+    let project = |p: V3| -> Option<(f32, f32, f32)> {
+        let x = vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12];
+        let y = vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13];
+        let w = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
+        if w <= 0.08 {
+            return None;
+        }
+        let inv = 1.0 / w;
+        Some(((x * inv * 0.5 + 0.5) * sw, (1.0 - (y * inv * 0.5 + 0.5)) * sh, w))
+    };
+    let px_per_block = |depth: f32| sh / (2.0 * depth * (35f32.to_radians()).tan());
+    let near = fog_near();
+    let far = fog_far();
 
+    // Прямоугольник: два треугольника, шесть вершин по 8 чисел.
+    let mut quad = |sx: f32, sy: f32, hw: f32, hh: f32, c: V3, depth: f32| {
+        let f = ((depth - near) / (far - near).max(0.001)).clamp(0.0, 1.0);
+        let sky = game.sky_color();
+        let r = c.x * (1.0 - f) + sky.x * f;
+        let g = c.y * (1.0 - f) + sky.y * f;
+        let b = c.z * (1.0 - f) + sky.z * f;
+        let (x0, x1) = (sx - hw, sx + hw);
+        let (y0, y1) = (sy - hh, sy + hh);
+        // Треугольники против часовой: (0,0) (1,0) (1,1) и (0,0) (1,1) (0,1).
+        let corners = [
+            (x0, y0, 0.0, 0.0),
+            (x1, y0, 1.0, 0.0),
+            (x1, y1, 1.0, 1.0),
+            (x0, y0, 0.0, 0.0),
+            (x1, y1, 1.0, 1.0),
+            (x0, y1, 0.0, 1.0),
+        ];
+        for (px, py, u, v) in corners {
+            out.extend_from_slice(&[px, py, u, v, r, g, b, 1.0]);
+        }
+    };
 
-
-
-
+    for e in &game.entities.list {
+        match e {
+            entities::Entity::Npc(n) => {
+                let Some((sx, sy, d)) = project(V3::new(n.pos.x, n.pos.y, n.pos.z)) else {
+                    continue;
+                };
+                let s = px_per_block(d);
+                quad(sx, sy - s * 0.55, s * 0.24, s * 0.55, V3::new(0.22, 0.42, 0.78), d);
+                quad(sx, sy - s * 1.30, s * 0.18, s * 0.18, V3::new(0.95, 0.78, 0.60), d);
+            }
+            entities::Entity::Bomb(b) => {
+                let Some((sx, sy, d)) = project(b.pos) else {
+                    continue;
+                };
+                let s = px_per_block(d);
+                let col = match b.kind {
+                    entities::BombKind::Tnt => V3::new(0.75, 0.18, 0.12),
+                    entities::BombKind::Barrel => V3::new(0.55, 0.35, 0.15),
+                    entities::BombKind::Cluster => V3::new(0.85, 0.65, 0.10),
+                    entities::BombKind::Thermite => V3::new(0.95, 0.95, 0.98),
+                    entities::BombKind::Nuke => V3::new(0.30, 0.90, 0.30),
+                };
+                let c = if b.fuse < 1.0 && (b.fuse * 8.0).sin() > 0.0 {
+                    V3::new(1.0, 0.95, 0.4)
+                } else {
+                    col
+                };
+                quad(sx, sy - s * 0.2, s * 0.16, s * 0.16, c, d);
+            }
+            entities::Entity::Vehicle(v) => {
+                let Some((sx, sy, d)) = project(v.pos) else {
+                    continue;
+                };
+                let s = px_per_block(d);
+                let (hw, hh) = v.kind.size();
+                let col = match v.kind {
+                    entities::VehicleKind::Car => V3::new(0.80, 0.20, 0.20),
+                    entities::VehicleKind::Truck => V3::new(0.25, 0.45, 0.85),
+                    entities::VehicleKind::Tank => V3::new(0.30, 0.42, 0.22),
+                };
+                quad(sx, sy - s * hh * 0.5, s * hw, s * hh * 0.5, col, d);
+            }
+        }
+    }
+}

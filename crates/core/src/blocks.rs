@@ -21,7 +21,17 @@ pub const LAMP: BlockId = 15;
 pub const BEDROCK: BlockId = 16;
 pub const SNOW: BlockId = 17;
 
-pub const NUM_BLOCKS: usize = 18;
+// Взрывчатка.
+//
+// Это те самые «бум-бум вещи»: раньше в игре были только заряды, которые
+// приклеиваются к стене и взрываются через 3 секунды. Теперь есть блоки-
+// взрывчатка, которые игроки ставят на карте, как в Minecraft: поджигаешь
+// — взрывается через полсекунды, сносит всё вокруг.
+pub const TNT: BlockId = 18;
+/// Усилитель взрыва: взрывается вдвое сильнее TNT.
+pub const TNT_BIG: BlockId = 19;
+
+pub const NUM_BLOCKS: usize = 20;
 
 // Индексы тайлов в атласе
 pub const T_GRASS_TOP: u8 = 0;
@@ -46,8 +56,11 @@ pub const T_SNOW: u8 = 18;
 pub const T_SNOW_SIDE: u8 = 19;
 pub const T_SUN: u8 = 20;
 pub const T_MOON: u8 = 21;
+// Взрывчатка.
+pub const T_TNT: u8 = 22;
+pub const T_TNT_SIDE: u8 = 23;
 
-pub const TILE_COUNT: usize = 22;
+pub const TILE_COUNT: usize = 24;
 
 /// Грань куба
 pub const FACE_PX: usize = 0;
@@ -134,6 +147,13 @@ pub fn face_tile(b: BlockId, face: usize) -> u8 {
         PORTAL => T_PORTAL,
         LAMP => T_LAMP,
         BEDROCK => T_BEDROCK,
+        TNT | TNT_BIG => {
+            if face == FACE_PY || face == FACE_NY {
+                T_TNT
+            } else {
+                T_TNT_SIDE
+            }
+        }
         SNOW => {
             if face == FACE_PY || face == FACE_NY {
                 T_SNOW
@@ -160,24 +180,26 @@ pub const FACE_SHADE: [f32; 6] = [0.80, 0.72, 1.0, 0.50, 0.90, 0.66];
 
 /// Названия для меню/справки
 pub const BLOCK_NAMES: [&str; NUM_BLOCKS] = [
-    "AIR",
-    "GRASS",
-    "DIRT",
-    "STONE",
-    "COBBLE",
-    "SAND",
-    "WOOD",
-    "PLANKS",
-    "LEAVES",
-    "GLASS",
-    "BRICK",
-    "OBSIDIAN",
-    "LAVA",
-    "WATER",
-    "PORTAL",
-    "LAMP",
-    "BEDROCK",
-    "SNOW",
+    "ВОЗДУХ",
+    "ТРАВА",
+    "ЗЕМЛЯ",
+    "КАМЕНЬ",
+    "БУЛЫЖНИК",
+    "ПЕСОК",
+    "ДЕРЕВО",
+    "ДОСКИ",
+    "ЛИСТВА",
+    "СТЕКЛО",
+    "КИРПИЧ",
+    "ОБСИДИАН",
+    "ЛАВА",
+    "ВОДА",
+    "ПОРТАЛ",
+    "ФОНАРЬ",
+    "ПОРОДА",
+    "СНЕГ",
+    "ТНТ",
+    "ТНТ МЕГА",
 ];
 
 /// Набор блоков в хотбаре (по порядку)

@@ -23,10 +23,11 @@ $Target = "aarch64-linux-android"
 
 Write-Host "== Сборка Rust ($Target) =="
 Push-Location $Root
+$RepoRoot = Split-Path -Parent $Root
 & cargo build --release -p rustcraft-android --target $Target
 Pop-Location
 
-$So = "$Root\target\$Target\release\librustcraft_android.so"
+$So = "$RepoRoot\target\$Target\release\librustcraft_android.so"
 if (!(Test-Path $So)) { throw "Не найден $So" }
 
 $Out = "$Root\build"

@@ -550,9 +550,14 @@ impl App {
             if self.in_menu {
                 ui::draw_menu(&mut ui, self.touches, VERSION);
             } else {
-                ui::draw_hud(&mut ui, &self.game, self.joy_center, self.joy.is_some(), self.debug);
+                ui::draw_hud(&mut ui, &self.game, self.joy_center, self.joy.is_some(), self.debug, true);
                 if self.game.paused {
                     ui::draw_pause(&mut ui, &self.game);
+                }
+                // Инвентарь поверх HUD: на телефоне его открывает кнопка
+                // в столбике действий, и он же перекрывает джойстик.
+                if self.game.inv_open {
+                    ui::draw_inventory(&mut ui, &self.game);
                 }
             }
             if ui.verts.is_empty() {
@@ -727,9 +732,13 @@ impl App {
                         logf("меню: играть");
                         self.enter_game();
                     }
-                    Some(MenuButton::NewWorld) => {
-                        logf("меню: новый мир");
-                        self.new_world();
+                    Some(MenuButton::NewForest) => {
+                        logf("меню: новый мир, лес");
+                        self.new_world_kind(rustcraft_core::world::GenKind::Terrain);
+                    }
+                    Some(MenuButton::NewCity) => {
+                        logf("меню: новый мир, город");
+                        self.new_world_kind(rustcraft_core::world::GenKind::City);
                     }
                     Some(MenuButton::Quit) => self.quit(),
                     None => {}
@@ -865,6 +874,13 @@ impl App {
                 logf(&format!("полёт: {}", self.game.flying));
             }
             Action::Pause => {
+                // Если открыт инвентарь, эта же кнопка его закрывает:
+                // отдельной кнопки «назад» на телефоне нет.
+                if self.game.inv_open {
+                    self.game.inv_open = false;
+                    self.game.inv_pick = None;
+                    return;
+                }
                 self.game.paused = true;
                 self.game.joy = [0.0, 0.0];
                 self.joy = None;
@@ -921,14 +937,19 @@ impl App {
 
     /// Сгенерировать новый мир и начать игру
     fn new_world(&mut self) {
+        self.new_world_kind(rustcraft_core::world::GenKind::Terrain);
+    }
+
+    /// Новый мир выбранного вида: лес или город.
+    fn new_world_kind(&mut self, kind: rustcraft_core::world::GenKind) {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.subsec_nanos() ^ d.as_secs() as u32) | 1)
             .unwrap_or(20260101);
-        self.game = Game::new(seed);
+        self.game = Game::new_world(seed, kind);
         self.save();
         self.enter_game();
-        logf(&format!("меню: новый мир, сид {seed}"));
+        logf(&format!("меню: новый мир {}, сид {seed}", kind.name()));
     }
 
     /// Закрыть приложение.

@@ -2,7 +2,7 @@
 
 use crate::blocks::*;
 use crate::math::V3;
-use crate::world::{World, CY, SEA_LEVEL};
+use crate::world::{GenKind, World, CY, SEA_LEVEL};
 
 pub const P_RADIUS: f32 = 0.30;
 pub const P_HEIGHT: f32 = 1.75;
@@ -14,6 +14,14 @@ pub const SPEED_SPRINT: f32 = 7.0;
 pub const REACH: f32 = 5.5;
 pub const SWIM_SPEED: f32 = 3.2;
 
+/// Банихоп: сколько прибавки к скорости даёт каждый удачный прыжок.
+pub const BUNNY_GAIN: f32 = 0.11;
+/// Потолок разгона банихопом (множитель к обычной скорости бега).
+pub const BUNNY_MAX: f32 = 2.35;
+/// Сколько секунд после прыжка ещё засчитывается «удачный» банихоп.
+/// Прыгнул сразу при касании земли — получил прибавку.
+pub const BUNNY_WINDOW: f32 = 0.22;
+
 pub struct Player {
     pub pos: V3,
     pub vel: V3,
@@ -23,6 +31,13 @@ pub struct Player {
     pub in_water: bool,
     pub head_in_water: bool,
     pub light: f32,
+    /// Множитель скорости, накопленный банихопом. 1.0 — без разгона.
+    pub bunny: f32,
+    /// Сколько секунд осталось в окне «прыжок засчитан».
+    pub bunny_window: f32,
+    /// Был ли прыжок в прошлом кадре: чтобы прибавка не начислялась
+    /// каждый кадр, пока кнопка зажата.
+    pub jump_held: bool,
 }
 
 impl Player {
@@ -36,6 +51,9 @@ impl Player {
             in_water: false,
             head_in_water: false,
             light: 1.0,
+            bunny: 1.0,
+            bunny_window: 0.0,
+            jump_held: false,
         }
     }
 
@@ -58,7 +76,11 @@ impl Player {
         let x0 = (x - r).floor() as i32;
         let x1 = (x + r).floor() as i32;
         let y0 = (y + 0.001).floor() as i32;
-        let y1 = (y + P_HEIGHT - 0.001).floor() as i32;
+        // Небольшой зазор под макушкой. Без него блок, в который игрок
+        // упирается головой (низкий потолок, нависание), считался
+        // столкновением при ЛЮБОМ горизонтальном шаге — игрок не мог
+        // сдвинуться вообще, хотя падение и прыжок работали.
+        let y1 = (y + P_HEIGHT - 0.05).floor() as i32;
         let z0 = (z - r).floor() as i32;
         let z1 = (z + r).floor() as i32;
         for by in y0..=y1 {
@@ -71,6 +93,83 @@ impl Player {
             }
         }
         false
+    }
+
+    /// Свободно ли место ровно в этой точке (весь объём игрока).
+    /// Нужно для «авто-шага»: если стоящее препятствие впереди низкое,
+    /// игрок должен подняться на него, а не упираться навсегда.
+    fn fits(world: &World, x: f32, y: f32, z: f32) -> bool {
+        !Self::collides(world, x, y, z)
+    }
+
+    /// Стоит ли игрок на твёрдом блоке прямо сейчас.
+    ///
+    /// Проверяем ровно под ступнями, с крошечным зазором вниз: если там
+    /// твёрдый блок — опора есть.
+    fn on_floor(&self, world: &World) -> bool {
+        Self::collides(world, self.pos.x, self.pos.y - 0.02, self.pos.z)
+    }
+
+    /// Высота грани блока, на который игрок может встать.
+    ///
+    /// Ищем ближайший твёрдый блок под ступнями и возвращаем его верх.
+    /// Если под ногами пусто — отдаём пол, чтобы не улететь вниз.
+    fn floor_below(&self, world: &World) -> f32 {
+        let mut y = self.pos.y.floor() as i32;
+        // Полблока вниз — уже достаточно: снап нужен на грань того блока,
+        // в который мы упёрлись, а не на дно мира.
+        let limit = (y - 2).max(0);
+        while y >= limit {
+            if is_solid(world.get(
+                self.pos.x.floor() as i32,
+                y,
+                self.pos.z.floor() as i32,
+            )) {
+                return (y + 1) as f32;
+            }
+            y -= 1;
+        }
+        self.pos.y
+    }
+
+    /// Попытка сдвинуться по горизонтали с автоматическим шагом на 1 блок.
+    ///
+    /// Раньше при любом столкновении скорость обнулялась, и уступ в один
+    /// блок останавливал игрока навсегда. Теперь сначала пробуем обычный
+    /// шаг, потом — шаг с подъёмом на 1.05 блока (как в Minecraft).
+    fn try_move(&mut self, world: &World, dx: f32, dz: f32) {
+        if dx == 0.0 && dz == 0.0 {
+            return;
+        }
+        let (px, py, pz) = (self.pos.x, self.pos.y, self.pos.z);
+        // Обычный шаг.
+        if Self::fits(world, px + dx, py, pz + dz) {
+            self.pos.x += dx;
+            self.pos.z += dz;
+            return;
+        }
+        // Шаг с подъёмом на блок.
+        //
+        // Раньше подъём был ровно 1.05: игрок вставал на 5 сотых блока
+        // выше поверхности, падал на неё за один кадр и — если продолжал
+        // идти вдоль уступа — поднимался снова. На ступеньках это давало
+        // заметное дёрганье. Теперь поднимаем ровно на грань блока плюс
+        // крошечный зазор, чтобы `collides` не срабатывал.
+        let up = py.floor() + 1.0 + 0.002;
+        if Self::fits(world, px, up, pz) && Self::fits(world, px + dx, up, pz + dz) {
+            self.pos.x += dx;
+            self.pos.z += dz;
+            self.pos.y = up;
+            self.on_ground = false;
+            return;
+        }
+        // Не прошли — гасим скорость по той оси, куда не пускают.
+        if !Self::fits(world, px + dx, py, pz) {
+            self.vel.x = 0.0;
+        }
+        if !Self::fits(world, px, py, pz + dz) {
+            self.vel.z = 0.0;
+        }
     }
 
     fn overlaps_block(&self, bx: i32, by: i32, bz: i32) -> bool {
@@ -113,14 +212,30 @@ impl Player {
         } else {
             SPEED
         };
+        // Банихоп разгоняет сверх обычной скорости, но только на земле/в
+        // воздухе, не в воде.
+        let speed = if self.in_water { speed } else { speed * self.bunny };
+
+        // Окно «удачного» прыжка тикает вниз. Если игрок долго стоит на
+        // земле, разгон постепенно сходит: банихоп — это про непрерывный
+        // бег, а не про то, что можно разогнаться и потом стоять быстрым.
+        if self.bunny_window > 0.0 {
+            self.bunny_window -= dt;
+        }
+        if self.on_ground && self.bunny_window <= 0.0 && !jump {
+            // Медленно теряем накопленный разгон: за секунду без прыжков
+            // уходит примерно десятая часть прибавки.
+            let decay = 1.0 - 0.12 * dt;
+            self.bunny = (1.0 + (self.bunny - 1.0) * decay).max(1.0);
+        }
 
         // Направление движения в мире.
         // Взгляд при yaw=0 смотрит в −Z, значит «вперёд» — это −Z, а не +Z.
         let s = self.yaw.sin();
         let c = self.yaw.cos();
         let (wx, wz) = (wish[0], wish[1]);
-        let mvx = wx * c + wz * s;
-        let mvz = wx * s - wz * c;
+        let mvx = wx * c - wz * s;
+        let mvz = -wx * s - wz * c;
 
         let accel = if self.on_ground { 42.0 } else if self.in_water { 18.0 } else { 12.0 };
         let target_vx = mvx * speed;
@@ -141,22 +256,23 @@ impl Player {
             self.vel.y -= GRAVITY * dt;
         }
 
-        // Перемещение по осям с проверкой коллизий
-        let step_x = self.vel.x * dt;
-        if step_x != 0.0 && !Self::collides(world, self.pos.x + step_x, self.pos.y, self.pos.z) {
-            self.pos.x += step_x;
-        } else {
-            self.vel.x = 0.0;
-        }
-        let step_z = self.vel.z * dt;
-        if step_z != 0.0 && !Self::collides(world, self.pos.x, self.pos.y, self.pos.z + step_z) {
-            self.pos.z += step_z;
-        } else {
-            self.vel.z = 0.0;
-        }
+        // Перемещение по горизонтали: с авто-шагом на уступ в один блок.
+        let (step_x, step_z) = (self.vel.x * dt, self.vel.z * dt);
+        self.try_move(world, step_x, step_z);
 
+        // Вертикальное перемещение.
+        //
+        // Устройство простое и намеренно «глупое»: пока внизу есть место —
+        // падаем; упёрлись — встаём ровно на грань блока и гасим скорость.
+        // Никаких подтягиваний к полу «на всякий случай»: именно они
+        // превращались в качели, когда игрок уже стоит на земле. Снап
+        // выполняется ТОЛЬКО в момент, когда шаг вниз упёрся в препятствие.
         let step_y = self.vel.y * dt;
-        if step_y != 0.0 && !Self::collides(world, self.pos.x, self.pos.y + step_y, self.pos.z) {
+        if step_y == 0.0 {
+            // Стоим. Опора проверяется отдельно, чтобы `on_ground` не врал
+            // после авто-шага: если под ногами блок, мы на земле.
+            self.on_ground = self.on_floor(world);
+        } else if !Self::collides(world, self.pos.x, self.pos.y + step_y, self.pos.z) {
             self.pos.y += step_y;
             if self.vel.y < 0.0 {
                 self.on_ground = false;
@@ -164,22 +280,42 @@ impl Player {
         } else {
             if self.vel.y < 0.0 {
                 self.on_ground = true;
-                // Прилипание к полу, чтобы не проваливаться
-                self.pos.y = (self.pos.y - 0.0001).round().max(1.0);
-                if Self::collides(world, self.pos.x, self.pos.y, self.pos.z) {
-                    self.pos.y += 0.02;
-                }
+                // Приземление: ставим на грань блока под ногами.
+                // floor, а не round: с round игрок подтягивался до целой
+                // высоты и висел в воздухе на блок над землёй.
+                self.pos.y = (self.pos.y + step_y).max(self.floor_below(world));
             }
             self.vel.y = 0.0;
         }
 
         // Прыжок
-        if jump && !self.in_water {
-            if self.on_ground {
-                self.vel.y = JUMP_V;
-                self.on_ground = false;
+        //
+        // Банихоп: пока кнопка прыжка зажата, игрок прыгает сам, едва
+        // коснувшись земли. Каждый прыжок, сделанный сразу после
+        // приземления, добавляет немного скорости. Нажал и держишь —
+        // разгоняешься. Отпустил — прыжки прекращаются, разгон тает.
+        let jump_now = if jump && self.on_ground {
+            // Успел ли в окно после приземления?
+            let chained = self.bunny_window > 0.0;
+            self.vel.y = JUMP_V;
+            self.on_ground = false;
+            if chained && !self.in_water {
+                self.bunny = (self.bunny + BUNNY_GAIN).min(BUNNY_MAX);
             }
+            true
+        } else {
+            false
+        };
+        let _ = jump_now;
+        // Окно открывается, пока игрок в воздухе: прыгнул — и при
+        // следующем касании земли прыжок опять засчитается.
+        if !self.on_ground && self.vel.y < 0.0 {
+            self.bunny_window = BUNNY_WINDOW;
         }
+        self.jump_held = jump;
+
+        // Горизонталь при банихопе не гасится: обычная физика выше уже
+        // подтянула скорость к цели, а цель теперь умножена на `bunny`.
 
         // Падение в пустоту
         if self.pos.y < -20.0 {
@@ -205,7 +341,21 @@ impl Player {
             }
             y -= 1;
         }
-        let y = y.max(SEA_LEVEL) + 2;
+        // Если опоры так и не нашли (y сполз до 1) — доверяем высоте из
+        // `world.spawn`: генератор знает свою поверхность лучше, чем
+        // перебор сверху вниз. Иначе в городе, где земля ниже уровня
+        // моря, игрока ставило на 32 при настоящей земле на 20 —
+        // он оказывался в воздухе и падал, а камера смотрела вниз.
+        //
+        // `SEA_LEVEL` подмешиваем только для обычного ландшафта: в городе
+        // вода не заливает улицы, и поднимать игрока незачем.
+        let ground = if y > 1 { y } else { world.spawn[1].floor() as i32 - 3 };
+        let y = if world.gen == GenKind::Terrain {
+            ground.max(SEA_LEVEL)
+        } else {
+            ground
+        };
+        let y = y.max(1) + 2;
         [sx, y as f32 + 0.1, sz]
     }
 }
@@ -290,4 +440,3 @@ pub fn raycast(world: &World, origin: V3, dir: V3, max_dist: f32) -> Option<RayH
     }
     None
 }
-

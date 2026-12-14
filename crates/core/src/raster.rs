@@ -56,6 +56,68 @@ impl Raster {
         std::fs::write(path, out)
     }
 
+    /// Нарисовать прямоугольник-«спрайт» из экранных координат.
+    ///
+    /// Нужен для сущностей: человечек, машина или танк — это не воксельная
+    /// геометрия, а плоская картинка, повёрнутая к камере (билборд). Так
+    /// делают все воксельные игры, и это в десятки раз дешевле, чем собирать
+    /// настоящую модель из кубов.
+    ///
+    /// `depth` — расстояние до спрайта: по нему спрайт перекрывается стенами
+    /// и растворяется в тумане.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprite(
+        &mut self,
+        sx: f32,
+        sy: f32,
+        hw: f32,
+        hh: f32,
+        color: V3,
+        depth: f32,
+        outline: Option<V3>,
+    ) {
+        if depth <= 0.05 {
+            return;
+        }
+        let x0 = (sx - hw).floor().max(0.0) as usize;
+        let x1 = ((sx + hw).ceil() as i64).clamp(0, self.w as i64) as usize;
+        let y0 = (sy - hh).floor().max(0.0) as usize;
+        let y1 = ((sy + hh).ceil() as i64).clamp(0, self.h as i64) as usize;
+        // Туман: дальше fog_far спрайт полностью растворяется в небе.
+        let fog = ((depth - self.fog_near) / (self.fog_far - self.fog_near)).clamp(0.0, 1.0);
+        let mix = |c: f32, s: f32| c * (1.0 - fog) + s * fog;
+        let mut col = [
+            mix(color.x, self.sky.x),
+            mix(color.y, self.sky.y),
+            mix(color.z, self.sky.z),
+        ];
+        // Контур: тёмная рамка в один пиксель делает спрайт читаемым на фоне
+        // такого же по цвету блока.
+        let edge = if let Some(o) = outline {
+            [
+                mix(o.x, self.sky.x),
+                mix(o.y, self.sky.y),
+                mix(o.z, self.sky.z),
+            ]
+        } else {
+            col
+        };
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * self.w + x;
+                if self.z[i] <= depth {
+                    continue;
+                }
+                let border = x == x0 || y == y0 || x + 1 == x1 || y + 1 == y1;
+                let c = if border { &edge } else { &mut col };
+                let p = i * 3;
+                self.px[p] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
+                self.px[p + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;
+                self.px[p + 2] = (c[2].clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        }
+    }
+
     /// Нарисовать треугольник: v — clip-space (x, y, w), uv, свет (shade, sky, emit)
     pub fn tri(
         &mut self,
@@ -214,7 +276,3 @@ impl Raster {
         let _ = any;
     }
 }
-
-
-
-
