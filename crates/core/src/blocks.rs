@@ -60,7 +60,59 @@ pub const T_MOON: u8 = 21;
 pub const T_TNT: u8 = 22;
 pub const T_TNT_SIDE: u8 = 23;
 
-pub const TILE_COUNT: usize = 24;
+// Спрайты сущностей (билборды). Раньше их «текстура» была случайным
+// тайлом атласа, поэтому человечки и машины выглядели как ходячие
+// блоки. Теперь у каждой сущности свой тайл с узнаваемой картинкой.
+pub const T_NPC_TOP: u8 = 24;
+pub const T_NPC_BODY: u8 = 25;
+pub const T_CAR: u8 = 26;
+pub const T_TRUCK: u8 = 27;
+pub const T_TANK: u8 = 28;
+pub const T_BOMB_TNT: u8 = 29;
+pub const T_BOMB_THERM: u8 = 30;
+pub const T_BOMB_NUKE: u8 = 31;
+
+pub const TILE_COUNT: usize = 32;
+
+/// Случайный сид нового мира: берём текущее время в миллисекундах и
+/// перемешиваем, чтобы два запуска подряд не давали одинаковый мир.
+pub fn random_seed() -> u32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E3779B97F4A7C15);
+    let mut x = ns ^ (0x9E3779B97F4A7C15u64.rotate_left(19));
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58476D1CE4E5B9);
+    x ^= x >> 32;
+    (x as u32).max(1)
+}
+
+/// Разобрать сид из строки, которую набрал игрок: числа в 10-й и 16-й
+/// системе, либо хеш от слова. Пустая строка — случайный сид.
+pub fn parse_seed(s: &str) -> u32 {
+    let t = s.trim();
+    if t.is_empty() {
+        return random_seed();
+    }
+    if let Ok(v) = t.parse::<u32>() {
+        return v.max(1);
+    }
+    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if let Ok(v) = u32::from_str_radix(h, 16) {
+            return v.max(1);
+        }
+    }
+    // Слово вроде «mama» превращаем в число (FNV-1a), иначе пусть остаётся
+    // случайный: неверный сид хуже предсказуемого.
+    let mut h: u32 = 0x811C9DC5;
+    for b in t.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h.max(1)
+}
 
 /// Грань куба
 pub const FACE_PX: usize = 0;

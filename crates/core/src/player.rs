@@ -38,6 +38,9 @@ pub struct Player {
     /// Был ли прыжок в прошлом кадре: чтобы прибавка не начислялась
     /// каждый кадр, пока кнопка зажата.
     pub jump_held: bool,
+    /// Дополнительный множитель скорости из настроек (банихоп и бег).
+    /// 1.0 — как раньше; ползунок в настройках может разогнать до 3x.
+    pub speed_mult: f32,
 }
 
 impl Player {
@@ -51,10 +54,11 @@ impl Player {
             in_water: false,
             head_in_water: false,
             light: 1.0,
-            bunny: 1.0,
-            bunny_window: 0.0,
-            jump_held: false,
-        }
+        bunny: 1.0,
+        bunny_window: 0.0,
+        jump_held: false,
+        speed_mult: 1.0,
+    }
     }
 
     pub fn eye(&self) -> V3 {
@@ -214,7 +218,11 @@ impl Player {
         };
         // Банихоп разгоняет сверх обычной скорости, но только на земле/в
         // воздухе, не в воде.
-        let speed = if self.in_water { speed } else { speed * self.bunny };
+        let speed = if self.in_water {
+            speed
+        } else {
+            speed * self.bunny * self.speed_mult.max(0.5)
+        };
 
         // Окно «удачного» прыжка тикает вниз. Если игрок долго стоит на
         // земле, разгон постепенно сходит: банихоп — это про непрерывный

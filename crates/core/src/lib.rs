@@ -41,6 +41,32 @@ pub const VIEW_STEPS: [f32; 6] = [110.0, 160.0, 220.0, 300.0, 400.0, 520.0];
 /// Текущая ступень дальности (индекс в `VIEW_STEPS`).
 pub static mut VIEW_STEP: usize = 0;
 
+/// Угол обзора игрока в градусах (настройка, меняется из меню настроек).
+pub static mut FOV_DEG: f32 = 70.0;
+
+/// Безопасное чтение угла обзора.
+pub fn fov_deg() -> f32 {
+    unsafe { FOV_DEG }
+}
+
+/// Задать угол обзора в допустимых пределах 35..=110 градусов.
+pub fn set_fov_deg(deg: f32) {
+    unsafe { FOV_DEG = deg.clamp(35.0, 110.0); }
+}
+
+/// Множитель скорости бега и банихопа (настройка из меню).
+pub static mut SPEED_MULT: f32 = 1.0;
+
+/// Текущий множитель скорости (безопасное чтение).
+pub fn speed_mult() -> f32 {
+    unsafe { SPEED_MULT }
+}
+
+/// Задать множитель скорости: 0.5..=3.0, шаг 0.25.
+pub fn set_speed_mult(m: f32) {
+    unsafe { SPEED_MULT = m.clamp(0.5, 3.0); }
+}
+
 /// Радиус прогрузки чанков, соответствующий текущей дальности.
 ///
 /// Считается от `FOG_NEAR`: чанк = 32 блока, и туман должен съедать край
@@ -97,6 +123,8 @@ pub struct Game {
     pub creative: bool,
     pub flying: bool,
     pub time: f32,
+    /// Фиксированная ночь (из меню настроек): часы не идут, сутки = ночь.
+    pub fixed_night: bool,
     pub hit: Option<RayHit>,
     /// Быстрый доступ: 12 ячеек под рукой.
     pub hotbar: inventory::Inventory,
@@ -199,6 +227,7 @@ impl Game {
             creative: false,
             flying: false,
             time: 0.28,
+            fixed_night: false,
             hit: None,
             hotbar,
             bag,
@@ -624,6 +653,9 @@ impl Game {
 
     /// 0 = полночь, 0.25 = утро, 0.5 = полдень, 0.75 = вечер
     pub fn day_factor(&self) -> f32 {
+        if self.fixed_night {
+            return 0.0;
+        }
         let c = ((self.time - 0.5) * std::f32::consts::TAU).cos();
         ((c + 0.30) / 1.30).clamp(0.0, 1.0)
     }
@@ -753,9 +785,11 @@ impl Game {
             return;
         }
         // Полный цикл суток — 10 минут
-        self.time += dt / 600.0;
-        if self.time > 1.0 {
-            self.time -= 1.0;
+        if !self.fixed_night {
+            self.time += dt / 600.0;
+            if self.time > 1.0 {
+                self.time -= 1.0;
+            }
         }
 
         let wish = [self.joy[0], self.joy[1]];
@@ -776,6 +810,9 @@ impl Game {
             self.player.vel = V3::new(0.0, 0.0, 0.0);
             self.player.on_ground = false;
         } else {
+            // Множитель скорости из настроек применяем прямо перед движением,
+            // чтобы ползунок в меню действовал сразу, без перезапуска.
+            self.player.speed_mult = speed_mult();
             self.player.update(&self.world, dt, wish, jump, sprint);
         }
 
@@ -883,12 +920,13 @@ impl Game {
 
     pub fn press_dig(&mut self) {
         self.dig();
-        // Раньше здесь ставился `dig_held = 0.30`, и это давало баг
-        // «рука ломает блок всегда»: `update` отсчитывал таймер, при нуле
-        // копал ещё раз и СНОВА ставил 0.18. Таймер сам себя подкармливал,
-        // остановить его можно было только клавишей, а не отпусканием мыши.
-        // Теперь удержание определяется положением кнопки мыши, а не таймером.
-        self.dig_held = 0.0;
+        // Удержание: после первого удара таймер запускает повторное
+        // копание каждые 0.18 c, пока кнопка мыши действительно зажата.
+        // Раньше таймер перезапускался самим `update` и копал вечно —
+        // теперь его сбрасывает приложение в момент отпускания кнопки.
+        if self.dig_held <= 0.0 {
+            self.dig_held = 0.30;
+        }
     }
 
     /// Переключить вид взрывчатки. Возвращает имя нового вида.
@@ -938,10 +976,30 @@ impl Game {
         self.message_t = 1.5;
     }
 
+    /// Задать сид мира в рантайме: генерирует новые чанки под этим сидом,
+    /// прежние чанки забываются, правки сбрасываются. Нужно для поля
+    /// «Сид мира» в главном меню.
+    pub fn set_world_seed(&mut self, seed: u32) {
+        self.world.seed = seed.max(1);
+        self.world.chunks.clear();
+        self.world.saved_edits.clear();
+        self.world.in_flight.clear();
+        self.world.gpu_in_flight.clear();
+        self.entities.clear();
+        self.world.ensure_around(self.player.pos.x, self.player.pos.z, view_chunks());
+        self.wait_chunks();
+        let sp = Player::spawn_for(&self.world);
+        self.player.pos = V3::new(sp[0], sp[1], sp[2]);
+        self.player.vel = V3::new(0.0, 0.0, 0.0);
+        self.spawn = sp;
+    }
+
     pub fn press_place(&mut self) {
         self.place();
-        // То же самое: таймер держал установку блоков после отпускания.
-        self.place_held = 0.0;
+        // То же удержание для ПКМ: блоки ставятся, пока кнопка зажата.
+        if self.place_held <= 0.0 {
+            self.place_held = 0.30;
+        }
     }
 
     pub fn touch_look(&mut self, dx: f32, dy: f32) {
@@ -961,7 +1019,7 @@ impl Game {
 
     pub fn view_proj(&self) -> M4 {
         let aspect = (self.screen_w / self.screen_h.max(1.0)).max(0.1);
-        let proj = perspective(70f32.to_radians(), aspect, 0.08, 260.0);
+        let proj = perspective(fov_deg().to_radians(), aspect, 0.08, 260.0);
         let v = view(self.player.eye(), self.player.yaw, self.player.pitch);
         mul(&proj, &v)
     }
@@ -1142,8 +1200,28 @@ pub fn render_entities_into(game: &Game, r: &mut raster::Raster) {
                 let body = V3::new(0.22, 0.42, 0.78);
                 let head = V3::new(0.95, 0.78, 0.60);
                 let dark = V3::new(0.05, 0.05, 0.08);
-                r.sprite(sx, sy - s * 0.55, s * 0.26, s * 0.55, body, d, Some(dark));
-                r.sprite(sx, sy - s * 1.35, s * 0.20, s * 0.20, head, d, Some(dark));
+                // Тело и голова — картинки из атласа, а не плоские цвета:
+                // у человечка теперь есть лицо, волосы и одежда.
+                r.sprite_uv(
+                    sx,
+                    sy - s * 0.55,
+                    s * 0.26,
+                    s * 0.55,
+                    body,
+                    d,
+                    Some(dark),
+                    Some(blocks::T_NPC_BODY),
+                );
+                r.sprite_uv(
+                    sx,
+                    sy - s * 1.35,
+                    s * 0.20,
+                    s * 0.20,
+                    head,
+                    d,
+                    Some(dark),
+                    Some(blocks::T_NPC_TOP),
+                );
             }
             entities::Entity::Bomb(b) => {
                 let Some((sx, sy, d)) = project(b.pos) else {
@@ -1165,7 +1243,22 @@ pub fn render_entities_into(game: &Game, r: &mut raster::Raster) {
                 } else {
                     col
                 };
-                r.sprite(sx, sy - s * 0.2, s * 0.18, s * 0.18, c, d, Some(V3::new(0.05, 0.05, 0.05)));
+                let tile = match b.kind {
+                    entities::BombKind::Tnt => Some(blocks::T_BOMB_TNT),
+                    entities::BombKind::Thermite => Some(blocks::T_BOMB_THERM),
+                    entities::BombKind::Nuke => Some(blocks::T_BOMB_NUKE),
+                    _ => None,
+                };
+                r.sprite_uv(
+                    sx,
+                    sy - s * 0.2,
+                    s * 0.18,
+                    s * 0.18,
+                    c,
+                    d,
+                    Some(V3::new(0.05, 0.05, 0.05)),
+                    tile,
+                );
             }
             entities::Entity::Vehicle(v) => {
                 let Some((sx, sy, d)) = project(v.pos) else {
@@ -1179,7 +1272,12 @@ pub fn render_entities_into(game: &Game, r: &mut raster::Raster) {
                     entities::VehicleKind::Tank => V3::new(0.30, 0.42, 0.22),
                 };
                 let dark = V3::new(0.06, 0.06, 0.06);
-                r.sprite(
+                let tile = match v.kind {
+                    entities::VehicleKind::Car => Some(blocks::T_CAR),
+                    entities::VehicleKind::Truck => Some(blocks::T_TRUCK),
+                    entities::VehicleKind::Tank => Some(blocks::T_TANK),
+                };
+                r.sprite_uv(
                     sx,
                     sy - s * hh * 0.5,
                     s * hw,
@@ -1187,6 +1285,7 @@ pub fn render_entities_into(game: &Game, r: &mut raster::Raster) {
                     col,
                     d,
                     Some(dark),
+                    tile,
                 );
                 // У танка — ствол: короткая линия в сторону взгляда.
                 if v.kind == entities::VehicleKind::Tank {
@@ -1240,8 +1339,17 @@ pub fn entity_verts_into(game: &Game, out: &mut Vec<f32>, sw: f32, sh: f32) {
     let near = fog_near();
     let far = fog_far();
 
-    // Прямоугольник: два треугольника, шесть вершин по 8 чисел.
-    let mut quad = |sx: f32, sy: f32, hw: f32, hh: f32, c: V3, depth: f32| {
+    // Прямоугольник: два треугольника, шесть вершин по 8 чисел. Одна функция
+    // на два режима — обычный цвет и картинка тайла айтласа (для сущностей).
+    #[allow(clippy::too_many_arguments)]
+    let emit = |out: &mut Vec<f32>,
+                        sx: f32,
+                        sy: f32,
+                        hw: f32,
+                        hh: f32,
+                        c: V3,
+                        depth: f32,
+                        tile: Option<u8>| {
         let f = ((depth - near) / (far - near).max(0.001)).clamp(0.0, 1.0);
         let sky = game.sky_color();
         let r = c.x * (1.0 - f) + sky.x * f;
@@ -1249,14 +1357,18 @@ pub fn entity_verts_into(game: &Game, out: &mut Vec<f32>, sw: f32, sh: f32) {
         let b = c.z * (1.0 - f) + sky.z * f;
         let (x0, x1) = (sx - hw, sx + hw);
         let (y0, y1) = (sy - hh, sy + hh);
-        // Треугольники против часовой: (0,0) (1,0) (1,1) и (0,0) (1,1) (0,1).
+        let uv = tile.map(texgen::tile_uv);
+        let (u0, v0, u1, v1) = match uv {
+            Some(t) => (t[0], t[3], t[2], t[1]),
+            None => (0.0, 1.0, 1.0, 0.0),
+        };
         let corners = [
-            (x0, y0, 0.0, 0.0),
-            (x1, y0, 1.0, 0.0),
-            (x1, y1, 1.0, 1.0),
-            (x0, y0, 0.0, 0.0),
-            (x1, y1, 1.0, 1.0),
-            (x0, y1, 0.0, 1.0),
+            (x0, y0, u0, v0),
+            (x1, y0, u1, v0),
+            (x1, y1, u1, v1),
+            (x0, y0, u0, v0),
+            (x1, y1, u1, v1),
+            (x0, y1, u0, v1),
         ];
         for (px, py, u, v) in corners {
             out.extend_from_slice(&[px, py, u, v, r, g, b, 1.0]);
@@ -1270,8 +1382,28 @@ pub fn entity_verts_into(game: &Game, out: &mut Vec<f32>, sw: f32, sh: f32) {
                     continue;
                 };
                 let s = px_per_block(d);
-                quad(sx, sy - s * 0.55, s * 0.24, s * 0.55, V3::new(0.22, 0.42, 0.78), d);
-                quad(sx, sy - s * 1.30, s * 0.18, s * 0.18, V3::new(0.95, 0.78, 0.60), d);
+                // Тело и голова берут картинку из атласа (тайлы NPC), иначе
+                // на Vulkan они рисовались сплошными прямоугольниками.
+                emit(
+                    out,
+                    sx,
+                    sy - s * 0.55,
+                    s * 0.26,
+                    s * 0.55,
+                    V3::new(0.22, 0.42, 0.78),
+                    d,
+                    Some(blocks::T_NPC_BODY),
+                );
+                emit(
+                    out,
+                    sx,
+                    sy - s * 1.35,
+                    s * 0.20,
+                    s * 0.20,
+                    V3::new(0.95, 0.78, 0.60),
+                    d,
+                    Some(blocks::T_NPC_TOP),
+                );
             }
             entities::Entity::Bomb(b) => {
                 let Some((sx, sy, d)) = project(b.pos) else {
@@ -1290,7 +1422,14 @@ pub fn entity_verts_into(game: &Game, out: &mut Vec<f32>, sw: f32, sh: f32) {
                 } else {
                     col
                 };
-                quad(sx, sy - s * 0.2, s * 0.16, s * 0.16, c, d);
+                let tile = match b.kind {
+                    entities::BombKind::Tnt => Some(blocks::T_BOMB_TNT),
+                    entities::BombKind::Thermite => Some(blocks::T_BOMB_THERM),
+                    entities::BombKind::Nuke => Some(blocks::T_BOMB_NUKE),
+                    _ => None,
+                };
+                let size = if tile.is_some() { s * 0.18 } else { s * 0.16 };
+                emit(out, sx, sy - s * 0.2, size, size, c, d, tile);
             }
             entities::Entity::Vehicle(v) => {
                 let Some((sx, sy, d)) = project(v.pos) else {
@@ -1303,7 +1442,12 @@ pub fn entity_verts_into(game: &Game, out: &mut Vec<f32>, sw: f32, sh: f32) {
                     entities::VehicleKind::Truck => V3::new(0.25, 0.45, 0.85),
                     entities::VehicleKind::Tank => V3::new(0.30, 0.42, 0.22),
                 };
-                quad(sx, sy - s * hh * 0.5, s * hw, s * hh * 0.5, col, d);
+                let tile = match v.kind {
+                    entities::VehicleKind::Car => blocks::T_CAR,
+                    entities::VehicleKind::Truck => blocks::T_TRUCK,
+                    entities::VehicleKind::Tank => blocks::T_TANK,
+                };
+                emit(out, sx, sy - s * hh * 0.5, s * hw, s * hh * 0.5, col, d, Some(tile));
             }
         }
     }

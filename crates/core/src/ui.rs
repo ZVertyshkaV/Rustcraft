@@ -48,10 +48,14 @@ pub enum MenuButton {
     NewForest,
     /// Новый мир с городом (кварталы, дома, улицы).
     NewCity,
+    /// Настройки (дальность, угол обзора, яркость дня).
+    Settings,
+    /// Управление (список клавиш) — кнопка над «Выход».
+    Controls,
     Quit,
 }
 
-pub const MENU_COUNT: usize = 4;
+pub const MENU_COUNT: usize = 6;
 
 pub fn menu_buttons(w: f32, h: f32) -> [Rect; MENU_COUNT] {
     let bw = (w * 0.40).clamp(260.0, 520.0);
@@ -59,12 +63,19 @@ pub fn menu_buttons(w: f32, h: f32) -> [Rect; MENU_COUNT] {
     let gap = bh * 0.26;
     let total = MENU_COUNT as f32 * bh + (MENU_COUNT as f32 - 1.0) * gap;
     let x = (w - bw) * 0.5;
-    let y0 = (h - total) * 0.5 + bh * 0.60;
+    // Чуть ниже центра: над кнопками теперь живёт поле «Сид мира».
+    let y0 = (h - total) * 0.5 + bh * 1.35;
     let mut out = [Rect::new(x, y0, bw, bh); MENU_COUNT];
     for (i, b) in out.iter_mut().enumerate() {
         *b = Rect::new(x, y0 + i as f32 * (bh + gap), bw, bh);
     }
     out
+}
+
+/// Поле ввода сида мира — прямоугольник над кнопками «Новый мир».
+pub fn seed_field(w: f32, h: f32) -> Rect {
+    let b = menu_buttons(w, h);
+    Rect::new(b[0].x, b[0].y - b[0].h * 0.62, b[0].w, b[0].h * 0.50)
 }
 
 pub fn hit_menu(w: f32, h: f32, x: f32, y: f32) -> Option<MenuButton> {
@@ -75,11 +86,220 @@ pub fn hit_menu(w: f32, h: f32, x: f32, y: f32) -> Option<MenuButton> {
                 0 => MenuButton::Play,
                 1 => MenuButton::NewForest,
                 2 => MenuButton::NewCity,
+                3 => MenuButton::Settings,
+                4 => MenuButton::Controls,
                 _ => MenuButton::Quit,
             });
         }
     }
     None
+}
+
+// ---------- Настройки ----------
+
+/// Пункт меню настроек.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsItem {
+    /// Дальность прорисовки: шаг по `VIEW_STEPS`.
+    ViewDistance,
+    /// Угол обзора: шаг по 5 градусов.
+    Fov,
+    /// Время суток: день (цикл) или фиксированная ночь.
+    Night,
+    /// Множитель скорости бега и банихопа.
+    Speed,
+    /// Назад.
+    Back,
+}
+
+pub const SETTINGS_COUNT: usize = 5;
+
+/// Кнопки экрана настроек: пять строк — минус/значение/плюс для трёх
+/// параметров и «Назад», плюс одна кнопка-переключатель на параметр.
+pub fn settings_buttons(w: f32, h: f32) -> [Rect; SETTINGS_COUNT] {
+    let bw = (w * 0.30).clamp(220.0, 400.0);
+    let bh = (bw * 0.14).clamp(36.0, 58.0);
+    let gap = bh * 0.30;
+    let total = SETTINGS_COUNT as f32 * bh + (SETTINGS_COUNT as f32 - 1.0) * gap;
+    let x = (w - bw) * 0.5;
+    let y0 = (h - total) * 0.5 + bh * 0.9;
+    let mut out = [Rect::new(x, y0, bw, bh); SETTINGS_COUNT];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = Rect::new(x, y0 + i as f32 * (bh + gap), bw, bh);
+    }
+    out
+}
+
+/// Кнопки-стрелки слева/справа от строки `i` параметров настроек.
+pub fn settings_arrows(w: f32, h: f32, i: usize) -> (Rect, Rect) {
+    let b = settings_buttons(w, h)[i.min(SETTINGS_COUNT - 1)];
+    let aw = (b.h * 0.9).max(28.0);
+    let l = Rect::new(b.x - aw - 10.0, b.y, aw, b.h);
+    let r = Rect::new(b.x + b.w + 10.0, b.y, aw, b.h);
+    (l, r)
+}
+
+pub fn hit_settings(w: f32, h: f32, x: f32, y: f32) -> Option<(SettingsItem, i32)> {
+    let items = [
+        SettingsItem::ViewDistance,
+        SettingsItem::Fov,
+        SettingsItem::Night,
+        SettingsItem::Speed,
+        SettingsItem::Back,
+    ];
+    for (i, item) in items.iter().enumerate() {
+        let b = settings_buttons(w, h)[i];
+        if b.contains_pad(x, y, 4.0) {
+            return Some((*item, 0));
+        }
+        if *item != SettingsItem::Back {
+            let (l, r) = settings_arrows(w, h, i);
+            if l.contains_pad(x, y, 4.0) {
+                return Some((*item, -1));
+            }
+            if r.contains_pad(x, y, 4.0) {
+                return Some((*item, 1));
+            }
+        }
+    }
+    None
+}
+
+/// Отрисовать экран настроек. `night` — включена ли фиксированная ночь.
+pub fn draw_settings(ui: &mut Ui, night: bool) {
+    let w = ui.w;
+    let h = ui.h;
+    let s = ui.scale;
+    ui.rect(0.0, 0.0, w, h, [0.03, 0.05, 0.09, 0.82]);
+
+    let title = "НАСТРОЙКИ";
+    let size = (h * 0.075).min(w * 0.05).max(26.0);
+    let tw = Ui::text_width(size, title);
+    ui.text((w - tw) * 0.5, h * 0.10, size, title, [0.90, 0.95, 1.0, 0.97]);
+
+    let view = crate::fog_near();
+    let fov = crate::fov_deg();
+    let speed = crate::speed_mult();
+    let labels = [
+        "ДАЛЬНОСТЬ".to_string(),
+        "УГОЛ ОБЗОРА".to_string(),
+        format!("НОЧЬ: {}", if night { "ВКЛ" } else { "ВЫКЛ" }),
+        "СКОРОСТЬ".to_string(),
+        "НАЗАД".to_string(),
+    ];
+    let buttons = settings_buttons(w, h);
+    for (i, b) in buttons.iter().enumerate() {
+        let hot = i == SETTINGS_COUNT - 1;
+        ui.rect(b.x, b.y, b.w, b.h, if hot { [0.13, 0.20, 0.16, 0.96] } else { [0.10, 0.12, 0.16, 0.96] });
+        ui.frame(
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            2.0 * s,
+            if hot { [0.40, 0.85, 0.50, 1.0] } else { [0.45, 0.48, 0.54, 1.0] },
+        );
+        let label = if i == 0 {
+            format!("{}{} блоков", labels[i], view as i32)
+        } else if i == 1 {
+            format!("{}{}°", labels[i], fov.round() as i32)
+        } else if i == 3 {
+            format!("{} x{:.1}", labels[i], speed)
+        } else {
+            labels[i].clone()
+        };
+        let lsize = b.h * 0.38;
+        let lw = Ui::text_width(lsize, &label);
+        ui.text(b.x + (b.w - lw) * 0.5, b.y + (b.h - lsize) * 0.5, lsize, &label, [0.95, 0.97, 1.0, 1.0]);
+
+        // Стрелки для всех параметров, кроме «Назад».
+        if i < SETTINGS_COUNT - 1 {
+            let (l, r) = settings_arrows(w, h, i);
+            for (rect, sign) in [(l, "-"), (r, "+")] {
+                ui.rect(rect.x, rect.y, rect.w, rect.h, [0.10, 0.12, 0.16, 0.96]);
+                ui.frame(rect.x, rect.y, rect.w, rect.h, 2.0 * s, [0.45, 0.48, 0.54, 1.0]);
+                let asize = rect.h * 0.5;
+                let aw = Ui::text_width(asize, sign);
+                ui.text(rect.x + (rect.w - aw) * 0.5, rect.y + (rect.h - asize) * 0.5, asize, sign, [0.95, 0.97, 1.0, 1.0]);
+            }
+        }
+    }
+
+    let hint = "СКОРОСТЬ — МНОЖИТЕЛЬ БЕГА И БАНИХОПА · ESC - ЗАКРЫТЬ";
+    let hs = (12.0 * s).max(10.0);
+    let hw = Ui::text_width(hs, hint);
+    if hw < w * 0.95 {
+        ui.text((w - hw) * 0.5, h - hs * 2.2, hs, hint, [0.75, 0.82, 0.90, 0.55]);
+    }
+}
+
+// ---------- Управление ----------
+
+/// Кнопка «Назад» на странице управления.
+pub fn controls_back_button(w: f32, h: f32) -> Rect {
+    let bw = (w * 0.30).clamp(180.0, 360.0);
+    let bh = (bw * 0.16).clamp(36.0, 60.0);
+    Rect::new((w - bw) * 0.5, h - bh * 1.8, bw, bh)
+}
+
+/// Попадает ли курсор в кнопку «Назад» страницы управления.
+pub fn hit_controls_back(w: f32, h: f32, x: f32, y: f32) -> bool {
+    controls_back_button(w, h).contains(x, y)
+}
+
+/// Страница «Управление»: список клавиш и мыши.
+pub fn draw_controls(ui: &mut Ui) {
+    let w = ui.w;
+    let h = ui.h;
+    let s = ui.scale;
+    ui.rect(0.0, 0.0, w, h, [0.03, 0.05, 0.09, 0.88]);
+
+    let title = "УПРАВЛЕНИЕ";
+    let size = (h * 0.07).min(w * 0.05).max(24.0);
+    let tw = Ui::text_width(size, title);
+    ui.text((w - tw) * 0.5, h * 0.07, size, title, [0.90, 0.95, 1.0, 0.97]);
+
+    let rows: [(&str, &str); 13] = [
+        ("W A S D", "движение"),
+        ("МЫШЬ", "обзор"),
+        ("ПРОБЕЛ", "прыжок, дважды — вкл/выкл креатив"),
+        ("SHIFT", "бег"),
+        ("CTRL", "присесть / лететь вниз"),
+        ("F", "полёт (креатив)"),
+        ("G", "сменить мир: лес / город"),
+        ("E", "инвентарь (перетаскивание предметов)"),
+        ("ЛКМ", "сломать блок (удержание)"),
+        ("ЛКМ ПКМ", "поставить блок (удержание)"),
+        ("КОЛЕСО МЫШИ", "выбрать слот"),
+        ("F3", "отладка (FPS, позиция)"),
+        ("F6", "консоль формул мира"),
+    ];
+    let row_h = ((h * 0.62) / rows.len() as f32).min(h * 0.055);
+    let fs = (row_h * 0.62).max(11.0);
+    let left = w * 0.14;
+    let col2 = w * 0.40;
+    let y0 = h * 0.18;
+    for (i, (key, what)) in rows.iter().enumerate() {
+        let y = y0 + i as f32 * row_h;
+        if i % 2 == 0 {
+            ui.rect(left - 8.0 * s, y, w * 0.72 + 16.0 * s, row_h, [1.0, 1.0, 1.0, 0.035]);
+        }
+        ui.text(left, y + (row_h - fs) * 0.5, fs, key, [0.98, 0.92, 0.70, 1.0]);
+        ui.text(col2, y + (row_h - fs) * 0.5, fs, what, [0.90, 0.95, 1.0, 0.94]);
+    }
+
+    let back = controls_back_button(w, h);
+    ui.rect(back.x, back.y, back.w, back.h, [0.10, 0.12, 0.16, 0.96]);
+    ui.frame(back.x, back.y, back.w, back.h, 2.0 * s, [0.45, 0.48, 0.54, 1.0]);
+    let bsize = back.h * 0.42;
+    let btext = "НАЗАД";
+    let bw2 = Ui::text_width(bsize, btext);
+    ui.text(back.x + (back.w - bw2) * 0.5, back.y + (back.h - bsize) * 0.5, bsize, btext, [0.95, 0.97, 1.0, 1.0]);
+
+    let hint = "ESC - ЗАКРЫТЬ";
+    let hs = (12.0 * s).max(10.0);
+    let hw = Ui::text_width(hs, hint);
+    ui.text((w - hw) * 0.5, h - hs * 2.2, hs, hint, [0.75, 0.82, 0.90, 0.55]);
 }
 
 // ---------- Пауза ----------
@@ -89,18 +309,20 @@ pub enum PauseButton {
     Resume,
     NewWorld,
     ToggleCreative,
+    Settings,
+    Controls,
     MainMenu,
     Exit,
 }
 
-pub fn pause_buttons(w: f32, h: f32) -> [Rect; 5] {
+pub fn pause_buttons(w: f32, h: f32) -> [Rect; 7] {
     let bw = (w * 0.42).clamp(240.0, 460.0);
     let bh = (bw * 0.145).clamp(38.0, 62.0);
     let gap = bh * 0.26;
-    let total = 5.0 * bh + 4.0 * gap;
+    let total = 7.0 * bh + 6.0 * gap;
     let x = (w - bw) * 0.5;
     let y0 = (h - total) * 0.5 + bh * 1.55;
-    let mut out = [Rect::new(x, y0, bw, bh); 5];
+    let mut out = [Rect::new(x, y0, bw, bh); 7];
     for (i, b) in out.iter_mut().enumerate() {
         *b = Rect::new(x, y0 + i as f32 * (bh + gap), bw, bh);
     }
@@ -110,13 +332,15 @@ pub fn pause_buttons(w: f32, h: f32) -> [Rect; 5] {
 pub fn hit_pause(w: f32, h: f32, x: f32, y: f32) -> Option<PauseButton> {
     for (i, b) in pause_buttons(w, h).iter().enumerate() {
         if b.contains_pad(x, y, 4.0) {
-            return Some(match i {
-                0 => PauseButton::Resume,
-                1 => PauseButton::NewWorld,
-                2 => PauseButton::ToggleCreative,
-                3 => PauseButton::MainMenu,
-                _ => PauseButton::Exit,
-            });
+                return Some(match i {
+                    0 => PauseButton::Resume,
+                    1 => PauseButton::NewWorld,
+                    2 => PauseButton::ToggleCreative,
+                    3 => PauseButton::Settings,
+                    4 => PauseButton::Controls,
+                    5 => PauseButton::MainMenu,
+                    _ => PauseButton::Exit,
+                });
         }
     }
     None
@@ -214,7 +438,13 @@ pub fn is_joystick_zone(w: f32, h: f32, x: f32, y: f32) -> bool {
 
 // ---------- Отрисовка: главное меню ----------
 
-pub fn draw_menu(ui: &mut Ui, touches: u32, version: &str) {
+pub fn draw_menu(
+    ui: &mut Ui,
+    touches: u32,
+    version: &str,
+    seed: &str,
+    seed_editing: bool,
+) {
     ui.clear();
     let w = ui.w;
     let h = ui.h;
@@ -259,6 +489,8 @@ pub fn draw_menu(ui: &mut Ui, touches: u32, version: &str) {
         "ИГРАТЬ",
         "НОВЫЙ МИР: ЛЕС",
         "НОВЫЙ МИР: ГОРОД",
+        "НАСТРОЙКИ",
+        "УПРАВЛЕНИЕ",
         "ВЫХОД",
     ];
     debug_assert_eq!(labels.len(), MENU_COUNT);
@@ -286,6 +518,26 @@ pub fn draw_menu(ui: &mut Ui, touches: u32, version: &str) {
             [0.95, 0.97, 1.0, 1.0],
         );
     }
+
+    // Поле «Сид мира»: пустое поле — случайный сид, введённое число —
+    // детерминированный мир (одинаковый у всех, кто введёт то же число).
+    let sf = seed_field(w, h);
+    ui.rect(sf.x, sf.y, sf.w, sf.h, [0.08, 0.10, 0.14, 0.96]);
+    ui.frame(sf.x, sf.y, sf.w, sf.h, 2.0 * s, [0.45, 0.48, 0.54, 1.0]);
+    let seed_text = if seed.is_empty() {
+        "СИД МИРА: СЛУЧАЙНЫЙ".to_string()
+    } else {
+        format!("СИД МИРА: {seed}{}", if seed_editing { "|" } else { "" })
+    };
+    let ssize = sf.h * 0.42;
+    let sw = Ui::text_width(ssize, &seed_text);
+    ui.text(
+        sf.x + (sf.w - sw) * 0.5,
+        sf.y + (sf.h - ssize) * 0.5,
+        ssize,
+        &seed_text,
+        [0.95, 0.97, 1.0, 1.0],
+    );
 
     let footer = format!("ВЕРСИЯ {version}   НАЖАТИЙ {touches}");
     let fs = (13.0 * s).max(11.0);
@@ -351,6 +603,8 @@ pub fn draw_pause(ui: &mut Ui, game: &Game) {
         "ПРОДОЛЖИТЬ".to_string(),
         "НОВЫЙ МИР".to_string(),
         if game.creative { "КРЕАТИВ: ВКЛ".to_string() } else { "КРЕАТИВ: ВЫКЛ".to_string() },
+        "НАСТРОЙКИ".to_string(),
+        "УПРАВЛЕНИЕ".to_string(),
         "ГЛАВНОЕ МЕНЮ".to_string(),
         "ВЫЙТИ ИЗ ИГРЫ".to_string(),
     ];

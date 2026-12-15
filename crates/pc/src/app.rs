@@ -118,6 +118,13 @@ pub fn run() {
         game,
         screen: Screen::Menu,
         paused: false,
+        settings_open: false,
+        controls_open: false,
+        seed_text: String::new(),
+        seed_editing: false,
+        left_was_down: false,
+        right_was_down: false,
+        fixed_night: false,
         debug: false,
         save_path: path,
         raster: Raster::new(16, 9),
@@ -153,9 +160,14 @@ pub fn run() {
     win.set_title(&title);
 
     while !app.quit {
-        // Текстовый ввод нужен только консоли формул: иначе каждая нажатая
-        // буква уходила бы в строку ввода во время движения.
-        let ev = win32::pump_with_text(&mut win, app.capture, app.game.console);
+        // Текстовый ввод нужен консоли формул и полю сида в главном меню:
+        // иначе каждая нажатая буква уходила бы в строку ввода во время
+        // движения.
+        let ev = win32::pump_with_text(
+            &mut win,
+            app.capture,
+            app.game.console || app.seed_editing,
+        );
         if ev.quit {
             break;
         }
@@ -209,6 +221,18 @@ pub fn run() {
                 app.game.console_char(c);
             }
         }
+        // Символы для поля «Сид мира» в главном меню: только цифры и
+        // латинские буквы (сид — u32, поэтому 0-9a-fA-F хватает, а
+        // произвольные буквы превращаются в хеш в parse_seed).
+        if app.seed_editing {
+            for &c in &ev.chars {
+                if (c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && app.seed_text.len() < 32
+                {
+                    app.seed_text.push(c);
+                }
+            }
+        }
         // Колесо: копим «сырую» дельту и переключаем слот на каждые 120.
         // Раньше делили каждое сообщение на 120 нацело, и тачпады с мелкими
         // шагами (30–60) вообще не двигали выбор.
@@ -258,6 +282,19 @@ struct App {
     game: Game,
     screen: Screen,
     paused: bool,
+    /// Открыт ли экран настроек (поверх меню или паузы).
+    settings_open: bool,
+    /// Открыта ли страница «Управление».
+    controls_open: bool,
+    /// Сид мира, введённый в главном меню (пусто — случайный).
+    seed_text: String,
+    /// В поле сида сейчас печатаем.
+    seed_editing: bool,
+    /// Кнопка мыши была зажата в прошлом кадре (края нажатия).
+    left_was_down: bool,
+    right_was_down: bool,
+    /// Фиксированная ночь из настроек.
+    fixed_night: bool,
     debug: bool,
     save_path: PathBuf,
     /// Видеокарта. `None` — Vulkan не поднялся, рисуем программно.
@@ -361,6 +398,9 @@ impl App {
     fn start_game(&mut self, win: &mut Window) {
         self.screen = Screen::Game;
         self.paused = false;
+        self.settings_open = false;
+        self.controls_open = false;
+        self.seed_editing = false;
         self.set_capture(win, true);
         self.last = Instant::now();
         // Разгон мира после входа в игру.
@@ -379,6 +419,9 @@ impl App {
         self.save();
         self.screen = Screen::Menu;
         self.paused = false;
+        self.settings_open = false;
+        self.controls_open = false;
+        self.seed_editing = false;
         self.set_capture(win, false);
         let t = self.window_title("меню");
         win.set_title(&t);
@@ -390,11 +433,25 @@ impl App {
 
     /// Новый мир выбранного вида: лес (ландшафт) или город.
     fn new_world_kind(&mut self, win: &mut Window, kind: GenKind) {
+        self.new_world_kind_seed(win, kind, None);
+    }
+
+    /// Новый мир с учётом поля «Сид мира»: пустое поле — случайный сид,
+    /// непустое — детерминированный (число или слово, хеш в `parse_seed`).
+    fn start_new_world_with_seed(&mut self, win: &mut Window, kind: GenKind) {
+        let seed = rustcraft_core::blocks::parse_seed(&self.seed_text);
+        self.new_world_kind_seed(win, kind, Some(seed));
+    }
+
+    /// Новый мир выбранного вида и, если задан, с конкретным сидом
+    /// (из поля «Сид мира» в главном меню).
+    fn new_world_kind_seed(&mut self, win: &mut Window, kind: GenKind, seed_override: Option<u32>) {
         // Новый сид каждый раз, иначе «новый мир» оказывался тем же самым:
         // раньше здесь брался только `SystemTime`, а два запуска в одну
         // секунду давали одинаковый мир.
-        let seed = fresh_seed();
+        let seed = seed_override.unwrap_or_else(fresh_seed);
         self.game = Game::new_world(seed, kind);
+        self.game.fixed_night = self.fixed_night;
         // Совсем новый мир: буферы чанков от прежнего не должны
         // показаться на тех же координатах.
         if let Some(g) = self.gpu.as_mut() {
@@ -528,9 +585,30 @@ impl App {
             }
             return;
         }
+        // Пока печатаем сид в главном меню, клавиатура принадлежит полю:
+        // Backspace стирает символ, Enter и Esc выходят. Остальные клавиши
+        // не должны прыгать и уж тем более переключать мир.
+        if self.seed_editing {
+            match key {
+                VK::BACK => {
+                    self.seed_text.pop();
+                }
+                VK::ESCAPE | VK::ENTER => {
+                    self.seed_editing = false;
+                }
+                _ => {}
+            }
+            return;
+        }
         match key {
             VK::ESCAPE => {
-                if self.screen == Screen::Menu {
+                if self.seed_editing {
+                    self.seed_editing = false;
+                } else if self.controls_open {
+                    self.controls_open = false;
+                } else if self.settings_open {
+                    self.settings_open = false;
+                } else if self.screen == Screen::Menu {
                     self.quit = true;
                 } else if self.game.inv_open {
                     // Esc закрывает инвентарь, а не ставит игру на паузу:
@@ -538,17 +616,17 @@ impl App {
                     self.game.inv_open = false;
                     self.game.inv_pick = None;
                     self.set_capture(win, true);
+            } else {
+                self.paused = !self.paused;
+                if self.paused {
+                    self.set_capture(win, false);
+                    self.save();
                 } else {
-                    self.paused = !self.paused;
-                    if self.paused {
-                        self.set_capture(win, false);
-                        self.save();
-                    } else {
-                        self.set_capture(win, true);
-                        self.last = Instant::now();
-                    }
+                    self.set_capture(win, true);
+                    self.last = Instant::now();
                 }
             }
+        }
             VK::F3 => self.debug = !self.debug,
             VK::F11 => {
                 // Полноэкранный режим. Захват мыши при этом не трогаем:
@@ -693,6 +771,49 @@ impl App {
         }
     }
 
+    /// Обработка клика по экрану настроек.
+    fn apply_settings_click(&mut self, w: f32, h: f32, sx: f32, sy: f32) {
+        let Some((item, dir)) = ui::hit_settings(w, h, sx, sy) else {
+            return;
+        };
+        match item {
+            ui::SettingsItem::ViewDistance => {
+                // dir=0 — клик по строке (циклический шаг), ±1 — стрелки.
+                let d = if dir == 0 { 1 } else { dir };
+                let v = rustcraft_core::cycle_view(d);
+                self.game.message = format!("Дальность: {:.0} блоков", v);
+                self.game.message_t = 2.0;
+            }
+            ui::SettingsItem::Fov => {
+                let d = if dir == 0 { 5.0 } else { dir as f32 * 5.0 };
+                rustcraft_core::set_fov_deg(rustcraft_core::fov_deg() + d);
+                self.game.message = format!("Угол обзора: {:.0}°", rustcraft_core::fov_deg());
+                self.game.message_t = 2.0;
+            }
+            ui::SettingsItem::Night => {
+                self.fixed_night = !self.fixed_night;
+                self.game.fixed_night = self.fixed_night;
+                self.game.message = if self.fixed_night {
+                    "Ночь включена"
+                } else {
+                    "День (цикл времени)"
+                }
+                .to_string();
+                self.game.message_t = 2.0;
+            }
+            ui::SettingsItem::Speed => {
+                // Шаг 0.25×, пределы 0.5..=3.0 (их же держит set_speed_mult).
+                let step = if dir == 0 { 0.25 } else { dir as f32 * 0.25 };
+                rustcraft_core::set_speed_mult(rustcraft_core::speed_mult() + step);
+                self.game.message = format!("Скорость: x{:.2}", rustcraft_core::speed_mult());
+                self.game.message_t = 2.0;
+            }
+            ui::SettingsItem::Back => {
+                self.settings_open = false;
+            }
+        }
+    }
+
     fn tick(&mut self, win: &mut Window, cw: i32, ch: i32, click: Option<(f32, f32)>, ev: &win32::Events) {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.05);
@@ -705,12 +826,35 @@ impl App {
             if let Some((x, y)) = click {
                 let sx = x * w as f32 / cw.max(1) as f32;
                 let sy = y * h as f32 / ch.max(1) as f32;
-                match ui::hit_menu(w as f32, h as f32, sx, sy) {
-                    Some(MenuButton::Play) => self.start_game(win),
-                    Some(MenuButton::NewForest) => self.new_world_kind(win, GenKind::Terrain),
-                    Some(MenuButton::NewCity) => self.new_world_kind(win, GenKind::City),
-                    Some(MenuButton::Quit) => self.quit = true,
-                    None => {}
+                if self.settings_open {
+                    self.apply_settings_click(w as f32, h as f32, sx, sy);
+                } else if self.controls_open {
+                    if ui::hit_controls_back(w as f32, h as f32, sx, sy) {
+                        self.controls_open = false;
+                    }
+                } else if self.seed_editing && ui::seed_field(w as f32, h as f32).contains(sx, sy) {
+                    // Клик по полю, пока печатаем, — просто продолжаем печатать.
+                } else {
+                    // Клик по полю сида включает печать; клик по любой
+                    // кнопке сначала выключает печать, иначе кнопки не нажимались бы.
+                    self.seed_editing = ui::seed_field(w as f32, h as f32).contains(sx, sy);
+                    if self.seed_editing {
+                        // Больше ничего: пользователь собирается ввести сид.
+                    } else {
+                        match ui::hit_menu(w as f32, h as f32, sx, sy) {
+                        Some(MenuButton::Play) => self.start_game(win),
+                        Some(MenuButton::NewForest) => {
+                            self.start_new_world_with_seed(win, GenKind::Terrain)
+                        }
+                        Some(MenuButton::NewCity) => {
+                            self.start_new_world_with_seed(win, GenKind::City)
+                        }
+                        Some(MenuButton::Settings) => self.settings_open = true,
+                        Some(MenuButton::Controls) => self.controls_open = true,
+                        Some(MenuButton::Quit) => self.quit = true,
+                        None => {}
+                    }
+                    }
                 }
             }
             self.update_world(dt, false);
@@ -749,17 +893,26 @@ impl App {
             if let Some((x, y)) = click {
                 let sx = x * w as f32 / cw.max(1) as f32;
                 let sy = y * h as f32 / ch.max(1) as f32;
-                match ui::hit_pause(w as f32, h as f32, sx, sy) {
-                    Some(PauseButton::Resume) => {
-                        self.paused = false;
-                        self.set_capture(win, true);
-                        self.last = Instant::now();
+                if self.settings_open {
+                    self.apply_settings_click(w as f32, h as f32, sx, sy);
+                } else {
+                    match ui::hit_pause(w as f32, h as f32, sx, sy) {
+                        Some(PauseButton::Resume) => {
+                            self.paused = false;
+                            self.set_capture(win, true);
+                            self.last = Instant::now();
+                        }
+                        Some(PauseButton::NewWorld) => self.new_world(win),
+                        Some(PauseButton::ToggleCreative) => self.game.creative = !self.game.creative,
+                        Some(PauseButton::Settings) => self.settings_open = true,
+                        Some(PauseButton::Controls) => {
+                            self.controls_open = true;
+                            self.settings_open = false;
+                        }
+                        Some(PauseButton::MainMenu) => self.to_menu(win),
+                        Some(PauseButton::Exit) => self.quit = true,
+                        None => {}
                     }
-                    Some(PauseButton::NewWorld) => self.new_world(win),
-                    Some(PauseButton::ToggleCreative) => self.game.creative = !self.game.creative,
-                    Some(PauseButton::MainMenu) => self.to_menu(win),
-                    Some(PauseButton::Exit) => self.quit = true,
-                    None => {}
                 }
             }
             self.draw(w, h, false, cw, ch);
@@ -892,19 +1045,25 @@ impl App {
 
         // Удержание кнопки мыши: копаем и ставим, пока кнопка нажата.
         //
-        // Раньше `press_dig` заводил таймер `dig_held = 0.30`, и `update`
-        // перезапускал его при каждом срабатывании. Таймер сам себя
-        // подкармливал — персонаж ломал блоки бесконечно, даже когда мышь
-        // отпущена. Теперь флаг зависит только от кнопки.
-        if ev.left_down {
+        // Вызов `press_dig` только в момент нажатия, а не каждый кадр:
+        // иначе таймер сбрасывался бы в 0.30 на каждом кадре и никогда не
+        // доходил бы до нуля — автоповтор не срабатывал бы вовсе.
+        // Флаг «кнопка была нажата в прошлом кадре» помнит `pressed`.
+        if ev.left_down && !self.left_was_down {
             self.game.press_dig();
-            self.game.dig_held = 0.30;
+        }
+        self.left_was_down = ev.left_down;
+        if ev.left_down {
+            // Удерживаем: таймер сам истечёт и запустит повтор.
         } else {
             self.game.dig_held = 0.0;
         }
-        if ev.right_down {
+        if ev.right_down && !self.right_was_down {
             self.game.press_place();
-            self.game.place_held = 0.30;
+        }
+        self.right_was_down = ev.right_down;
+        if ev.right_down {
+            // Удерживаем: таймер сам истечёт и запустит повтор.
         } else {
             self.game.place_held = 0.0;
         }
@@ -1054,7 +1213,19 @@ impl App {
         // UI собираем в вершины — их одинаково понимают оба пути.
         let mut ui = Ui::new(w as f32, h as f32);
         if menu {
-            ui::draw_menu(&mut ui, self.frame_count as u32, VERSION);
+            ui::draw_menu(
+                &mut ui,
+                self.frame_count as u32,
+                VERSION,
+                &self.seed_text,
+                self.seed_editing,
+            );
+            if self.settings_open {
+                ui::draw_settings(&mut ui, self.fixed_night);
+            }
+            if self.controls_open {
+                ui::draw_controls(&mut ui);
+            }
             // Консоль формул можно открыть и из меню: она живёт поверх
             // любого экрана, чтобы не требовалось сначала входить в мир.
             if self.game.console {
@@ -1077,6 +1248,12 @@ impl App {
             }
             if self.paused {
                 ui::draw_pause(&mut ui, &self.game);
+                if self.settings_open {
+                    ui::draw_settings(&mut ui, self.fixed_night);
+                }
+                if self.controls_open {
+                    ui::draw_controls(&mut ui);
+                }
             }
             // Инвентарь рисуется поверх HUD: он и так перекрывает экран,
             // но хотбар и подсказки остаются видны снизу.

@@ -76,6 +76,27 @@ impl Raster {
         depth: f32,
         outline: Option<V3>,
     ) {
+        self.sprite_uv(sx, sy, hw, hh, color, depth, outline, None);
+    }
+
+    /// То же, что `sprite`, но с картинкой из атласа (тайл `tile`).
+    ///
+    /// Раньше человечек и машина были просто цветными прямоугольниками,
+    /// и «текстура» ходячих людей выглядела как цветной блок. Теперь
+    /// каждый спрайт выбирает тайл атласа по пикселям; фон тайла —
+    /// альфа 0, он пропускается.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sprite_uv(
+        &mut self,
+        sx: f32,
+        sy: f32,
+        hw: f32,
+        hh: f32,
+        color: V3,
+        depth: f32,
+        outline: Option<V3>,
+        tile: Option<u8>,
+    ) {
         if depth <= 0.05 {
             return;
         }
@@ -102,6 +123,8 @@ impl Raster {
         } else {
             col
         };
+        let atlas = tile.map(|t| (crate::texgen::build_atlas(), t));
+        let tex = atlas.as_ref().map(|(buf, t)| (buf, crate::texgen::tile_uv(*t)));
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = y * self.w + x;
@@ -109,6 +132,35 @@ impl Raster {
                     continue;
                 }
                 let border = x == x0 || y == y0 || x + 1 == x1 || y + 1 == y1;
+                if !border {
+                    if let Some((buf, uv)) = &tex {
+                        let u = (x - x0) as f32 / (x1 - x0).max(1) as f32;
+                        let v = (y - y0) as f32 / (y1 - y0).max(1) as f32;
+                        let tu = uv[0] + (uv[2] - uv[0]) * u;
+                        let tv = uv[1] + (uv[3] - uv[1]) * v;
+                        let tx = (tu * crate::texgen::ATLAS as f32)
+                            .clamp(0.0, crate::texgen::ATLAS as f32 - 1.0) as usize;
+                        let ty = (tv * crate::texgen::ATLAS as f32)
+                            .clamp(0.0, crate::texgen::ATLAS as f32 - 1.0) as usize;
+                        let ti = (ty * crate::texgen::ATLAS + tx) * 4;
+                        if buf[ti + 3] < 8 {
+                            continue;
+                        }
+                        let fog = ((depth - self.fog_near) / (self.fog_far - self.fog_near))
+                            .clamp(0.0, 1.0);
+                        let p = i * 3;
+                        self.px[p] = (buf[ti] as f32 * (1.0 - fog)
+                            + self.sky.x * 255.0 * fog)
+                            .clamp(0.0, 255.0) as u8;
+                        self.px[p + 1] = (buf[ti + 1] as f32 * (1.0 - fog)
+                            + self.sky.y * 255.0 * fog)
+                            .clamp(0.0, 255.0) as u8;
+                        self.px[p + 2] = (buf[ti + 2] as f32 * (1.0 - fog)
+                            + self.sky.z * 255.0 * fog)
+                            .clamp(0.0, 255.0) as u8;
+                        continue;
+                    }
+                }
                 let c = if border { &edge } else { &mut col };
                 let p = i * 3;
                 self.px[p] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
