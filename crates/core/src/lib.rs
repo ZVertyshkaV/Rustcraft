@@ -151,6 +151,19 @@ pub struct Game {
     /// — это несколько секунд заморозки. Очередь обходится по несколько
     /// чанков за кадр, начиная с ближних к игроку.
     formula_queue: std::collections::VecDeque<(i32, i32)>,
+    /// Запасное измерение: второе из двух миров (лес и город).
+    ///
+    /// Когда игрок переключается клавишей G, текущий мир складывается
+    /// сюда (вместе со временем суток и позицией игрока), а из этого
+    /// слота поднимается другое измерение. Так между переключениями не
+    /// теряется прогресс (правки блоков, точка входа), а старый мир
+    /// остаётся полностью отдельным: у него своя карта чанков, свои
+    /// правки, свой спавн.
+    ///
+    /// В слоте лежит кортеж: мир, время суток в нём и позиция игрока
+    /// (если он там уже был). В начале игры слот пуст — второе измерение
+    /// создаётся при первом заходе.
+    pub stash: Option<(world::World, f32, Option<(math::V3, f32, f32)>)>,
     /// Какой рецепт сейчас подсвечен в списке консоли.
     pub recipe_sel: usize,
 }
@@ -218,6 +231,7 @@ impl Game {
             mode: formula::Mode::Height,
             live: false,
             formula_queue: std::collections::VecDeque::new(),
+            stash: None,
             recipe_sel: 0,
         };
         // Сначала грузим чанки, потом ищем поверхность для спавна
@@ -277,16 +291,59 @@ impl Game {
         if !loaded.bag.is_empty() {
             g.bag.restore(&loaded.bag);
         }
+        // Второе измерение из файла: если его сохранили, оно снова лежит
+        // в слоте и его можно поднять клавишей G — с постройками и временем.
+        if let Some(st) = loaded.stash {
+            let mut sw = st.world;
+            sw.enable_pool(workers);
+            g.stash = Some((
+                sw,
+                st.time,
+                Some((V3::new(st.pos[0], st.pos[1], st.pos[2]), st.yaw, st.pitch)),
+            ));
+        }
         g.world.ensure_around(g.player.pos.x, g.player.pos.z, view_chunks());
         g.wait_chunks();
         g
     }
 
     pub fn save_data(&self) -> Vec<u8> {
+        let hotbar = self.hotbar.snapshot();
+        let bag = self.bag.snapshot();
+        // Запасное измерение пишем вместе с основным: иначе после
+        // перезапуска второе измерение (лес или город) оказалось бы
+        // потерянным, а его постройки — стёртыми.
+        let stash_world = self.stash.as_ref().map(|s| &s.0);
+        let stash_pos = self
+            .stash
+            .as_ref()
+            .and_then(|s| s.2)
+            .map(|(p, _, _)| [p.x, p.y, p.z])
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let stash_pos_full = self
+            .stash
+            .as_ref()
+            .and_then(|s| s.2)
+            .map(|(p, yaw, pitch)| (p, yaw, pitch));
+        let stash_hotbar: Vec<(u8, u32)> = Vec::new();
+        let stash_bag: Vec<(u8, u32)> = Vec::new();
+        let stash_extra = match (stash_world, stash_pos_full) {
+            (Some(w), _) => Some(save::StashExtra {
+                world: w,
+                pos: stash_pos,
+                yaw: stash_pos_full.map(|v| v.1).unwrap_or(0.0),
+                pitch: stash_pos_full.map(|v| v.2).unwrap_or(0.0),
+                time: self.stash.as_ref().map(|s| s.1).unwrap_or(0.28),
+                hotbar: &stash_hotbar,
+                bag: &stash_bag,
+            }),
+            _ => None,
+        };
         let extras = save::Extras {
             time: self.time,
-            hotbar: &self.hotbar.snapshot(),
-            bag: &self.bag.snapshot(),
+            hotbar: &hotbar,
+            bag: &bag,
+            stash: stash_extra.as_ref(),
         };
         save::save(&self.world, &self.player, &extras)
     }
@@ -449,48 +506,117 @@ impl Game {
         }
     }
 
-    /// Переключить мир: лес ↔ город. Мир пересоздаётся целиком.
+    /// Переключить мир: лес ↔ город.
+    ///
+    /// Раньше мир просто пересоздавался целиком, и всё, что игрок построил
+    /// или изменил, пропадало — как будто «другое измерение» всегда новое.
+    /// Теперь их ровно два, и текущий мир при переходе складывается в
+    /// `stash`, а из `stash` поднимается второе измерение со своим
+    /// накопленным состоянием. Правки блоков, позиция входа и время суток
+    /// переживают переключение туда-обратно.
+    ///
+    /// «Кэш» прежнего мира — чанки, заказы на видеокарту, очередь готовых
+    /// рельефов — при переходе не течёт в новое измерение: новый мир
+    /// создаётся с чистыми структурами, а старый вместе со своими
+    /// очередями остаётся в `stash` до возвращения. Никакие чанки старого
+    /// измерения не попадают в новое.
     pub fn switch_world(&mut self, kind: world::GenKind, seed: u32) {
-        let mut world = World::with_kind(seed, kind);
-        // Старый пул не переиспользуем: его потоки всё ещё доделывают
-        // чанки прошлого мира, и они нам не нужны.
-        let workers = pool::core_count().saturating_sub(1).max(1);
-        world.enable_pool(workers);
-        self.world = world;
-        // ПОРЯДОК ВАЖЕН. Раньше спавн искали ДО загрузки чанков: `spawn_for`
-        // читал пустой мир, не находил под ногами опоры и ставил игрока на
-        // предельную высоту. Он оказывался в воздухе над недогруженным
-        // миром, падал, а камера смотрела вниз — это и было «мир
-        // переворачивается» при нажатии G.
+        // Состояние, которое не привязано к блочной карте, переживает
+        // переход: сумка, хотбар, выбранная ячейка, творческий режим.
         //
-        // Теперь сначала грузим чанки, потом ищем поверхность.
-        //
-        // Второй баг того же места: `wait_chunks` ограничен 4 секундами, и
-        // при медленном пуле под ногами оказывалась НЕДОГРУЖЕННАЯ земля.
-        // `World::get` для незагруженного города отдаёт камень до уровня 20,
-        // но для формулы ответа у него нет — он честно возвращает воздух, и
-        // игрок снова появлялся в воздухе. Теперь точку спавна дополнительно
-        // проверяем ПОСЛЕ полной прогрузки окрестностей.
-        let sp = self.world.spawn;
-        self.world.ensure_around(sp[0], sp[2], view_chunks());
-        self.wait_chunks();
-        let mut sp = Player::spawn_for(&self.world);
-        if self.world.gen == world::GenKind::City {
-            // В городе гарантируем опору: ставим над самой высокой
-            // непрозрачной точкой колонки, чтобы игрок не оказался внутри
-            // крыши или стены.
-            let ground = self.world.column_top(sp[0] as i32, sp[2] as i32);
-            sp[1] = (ground + 2) as f32;
+        // Складываем уходящий мир в запасной слот. Его очередь готовых
+        // чанков и заказы на видеокарту просто лежат в мире и подберутся
+        // при возвращении; новый мир их не видит.
+        let was_kind = self.world.gen;
+        if was_kind == kind {
+            // Тот же мир — нечего переключать. Это бывает после загрузки
+            // сохранения: world уже нужного вида, но игрок должен встать
+            // на спавн этого измерения. Старое измерение из слота
+            // отбрасываем: его чанки больше не нужны.
+            self.stash = None;
+        } else {
+            let old_time = self.time;
+            let old_pos = self.player.pos;
+            let yaw = self.player.yaw;
+            let pitch = self.player.pitch;
+            // Забираем из запаса то измерение, в которое входим. Если его
+            // там ещё не было (первый вход) — создаём с чистого листа.
+            let (mut next_world, saved_time, saved_prev) = match self.stash.take() {
+                Some((w, t, p)) if w.gen == kind => (w, t, p),
+                _ => {
+                    let mut w = World::with_kind(seed, kind);
+                    w.enable_pool(pool::core_count().saturating_sub(1).max(1));
+                    (w, 0.28f32, None)
+                }
+            };
+            // Убедиться, что у мира есть пулы рабочих потоков: он мог
+            // полежать в стеше с живыми пулами, но на всякий случай.
+            next_world.enable_pool(pool::core_count().saturating_sub(1).max(1));
+
+            // Кладём уходящий мир в stash до замены поля, чтобы ничего не
+            // потерять. Его чанки, очередь готовых и заказы на видеокарту
+            // едут вместе с ним — это «кэш» именно того измерения.
+            let old_world = std::mem::replace(&mut self.world, next_world);
+            self.stash = Some((old_world, old_time, Some((old_pos, yaw, pitch))));
+
+            // Время суток у нового измерения своё: утро для свежего,
+            // сохранённое — для уже обжитого.
+            self.time = saved_time;
+            if let Some((pos, yaw, pitch)) = saved_prev {
+                // Возвращение в уже обжитое измерение: ставим игрока туда,
+                // где он был, но сначала даём миру догрузиться под ногами.
+                self.world.ensure_around(pos.x, pos.z, view_chunks());
+                self.wait_chunks();
+                self.player.pos = pos;
+                self.player.yaw = yaw;
+                self.player.pitch = pitch;
+            } else {
+                // Первый вход в это измерение.
+                //
+                // ПОРЯДОК ВАЖЕН. Сначала грузим чанки, потом ищем
+                // поверхность: `spawn_for` на пустом мире не находил опору
+                // и ставил игрока в воздух — это было «мир переворачивается»
+                // при нажатии G.
+                self.world.ensure_around(self.world.spawn[0], self.world.spawn[2], view_chunks());
+                self.wait_chunks();
+                let mut sp = Player::spawn_for(&self.world);
+                if self.world.gen == world::GenKind::City {
+                    // В городе гарантируем опору: ставим над самой высокой
+                    // непрозрачной точкой колонки, чтобы игрок не оказался
+                    // внутри крыши или стены.
+                    let ground = self.world.column_top(sp[0] as i32, sp[2] as i32);
+                    sp[1] = (ground + 2) as f32;
+                }
+                self.player.pos = math::V3::new(sp[0], sp[1], sp[2]);
+                self.player.yaw = 0.0;
+                self.player.pitch = 0.0;
+                self.spawn = sp;
+            }
+            self.player.vel = math::V3::new(0.0, 0.0, 0.0);
         }
-        self.player.pos = math::V3::new(sp[0], sp[1], sp[2]);
-        self.player.vel = math::V3::new(0.0, 0.0, 0.0);
-        self.player.yaw = 0.0;
-        self.player.pitch = 0.0;
-        self.spawn = sp;
+
+        // Что бы ни случилось выше — игрок стоит в новом измерении, а мир
+        // под ногами должен быть прогружен.
         self.world
             .ensure_around(self.player.pos.x, self.player.pos.z, view_chunks());
         self.wait_chunks();
-        self.message = format!("МИР: {}", kind.name());
+
+        // Сбрасываем всё, что привязано к прошлому месту: прицел, тряску,
+        // сущности (человечки и заряды принадлежали старому измерению),
+        // таймер NPC и очередь формулы. Это и есть «чистый кэш» нового
+        // измерения: ни один объект старого не остаётся вживых.
+        self.hit = None;
+        self.shake = 0.0;
+        self.entities.clear();
+        self.npc_timer = 0.0;
+        self.formula_queue.clear();
+        self.pending_tnt.clear();
+        // Формула принадлежит старому измерению: в новом она не действует.
+        self.world.formula = None;
+        self.console = false;
+        self.note.clear();
+        self.note_t = 0.0;
+        self.message = format!("ИЗМЕРЕНИЕ: {}", self.world.gen.name());
         self.message_t = 3.0;
     }
 

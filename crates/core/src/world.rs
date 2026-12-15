@@ -440,6 +440,40 @@ impl GenKind {
     }
 }
 
+/// Сколько всего измерений (миров) в игре.
+///
+/// Их ровно два: лес и город. Это разные измерения, а не один мир с
+/// разной генерацией: у каждого своё состояние — свои чанки, правки,
+/// время суток и точка входа. Переключение клавишей G переносит игрока
+/// между ними и не смешивает их друг с другом.
+pub const DIMENSION_COUNT: usize = 2;
+
+impl GenKind {
+    /// Номер измерения: 0 — лес, 1 — город.
+    pub fn index(self) -> usize {
+        match self {
+            GenKind::Terrain => 0,
+            GenKind::City => 1,
+        }
+    }
+
+    /// Измерение по номеру.
+    pub fn from_index(i: usize) -> GenKind {
+        match i {
+            1 => GenKind::City,
+            _ => GenKind::Terrain,
+        }
+    }
+
+    /// Соседнее измерение: лес ↔ город.
+    pub fn other(self) -> GenKind {
+        match self {
+            GenKind::Terrain => GenKind::City,
+            GenKind::City => GenKind::Terrain,
+        }
+    }
+}
+
 impl World {
     pub fn new(seed: u32) -> World {
         World::with_kind(seed, GenKind::Terrain)

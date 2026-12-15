@@ -1915,6 +1915,33 @@ impl Renderer {
         result
     }
 
+    /// Выгрузить из видеопамяти все буферы чанков.
+    ///
+    /// Нужно при смене измерения (лес ↔ город): ключи буферов — просто
+    /// `(cx, cz)`, без номера мира, поэтому буфер чанка «из леса» мог бы
+    /// остаться в памяти и показаться на месте города с тем же адресом.
+    /// Полная очистка гарантирует, что в новое измерение не утечёт ничего
+    /// из прошлого — ни чанк, ни его меш.
+    pub unsafe fn clear_chunk_cache(&mut self) {
+        let Some(v) = vk::lib() else { return };
+        if self.chunk_buffers.is_empty() {
+            self.chunk_stamps.clear();
+            return;
+        }
+        (v.vkDeviceWaitIdle)(self.device);
+        for (_, gpu) in self.chunk_buffers.drain() {
+            if let Some((buf, mem, _)) = gpu.opaque {
+                (v.vkDestroyBuffer)(self.device, buf, ptr::null());
+                (v.vkFreeMemory)(self.device, mem, ptr::null());
+            }
+            if let Some((buf, mem, _)) = gpu.alpha {
+                (v.vkDestroyBuffer)(self.device, buf, ptr::null());
+                (v.vkFreeMemory)(self.device, mem, ptr::null());
+            }
+        }
+        self.chunk_stamps.clear();
+    }
+
     ///
     /// Перестроение мешей делает ядро (`Game::rebuild_dirty`), здесь — только
     /// сравнение отпечатков и копирование готовых вершин.

@@ -395,6 +395,11 @@ impl App {
         // секунду давали одинаковый мир.
         let seed = fresh_seed();
         self.game = Game::new_world(seed, kind);
+        // Совсем новый мир: буферы чанков от прежнего не должны
+        // показаться на тех же координатах.
+        if let Some(g) = self.gpu.as_mut() {
+            unsafe { g.clear_chunk_cache() };
+        }
         let (cw, ch) = win.client_size();
         self.ensure_target(cw, ch);
         // Старый мир сохраняем в .bak, чтобы случайный «NEW WORLD» не стирал
@@ -577,6 +582,12 @@ impl App {
                     };
                     let seed = self.game.world.seed;
                     self.game.switch_world(kind, seed);
+                    // Кэш чанков на видеокарте не знает о «двух мирах»:
+                    // его ключи — просто координаты. Сбрасываем, чтобы
+                    // мешы старого измерения не утекли в новое.
+                    if let Some(g) = self.gpu.as_mut() {
+                        unsafe { g.clear_chunk_cache() };
+                    }
                 }
             }
             VK::LBRACKET => {

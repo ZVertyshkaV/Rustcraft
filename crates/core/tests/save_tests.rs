@@ -32,6 +32,7 @@ mod tests {
                 time: 1234.5,
                 hotbar: &hot.snapshot(),
                 bag: &bag.snapshot(),
+                stash: None,
             },
         );
 
@@ -68,6 +69,7 @@ mod tests {
                 time: 0.0,
                 hotbar: &hot.snapshot(),
                 bag: &bag.snapshot(),
+                stash: None,
             },
         );
 
@@ -86,6 +88,51 @@ mod tests {
         let got = save::load(b"garbage", 7);
         assert!(!got.ok);
         assert!(got.bag.is_empty());
+    }
+
+    /// Второе измерение (запасной мир) переживает запись и чтение: у него
+    /// свой вид генерации, своя позиция и время суток.
+    #[test]
+    fn второе_измерение_сохраняется() {
+        use rustcraft_core::save::StashExtra;
+        use rustcraft_core::world::GenKind;
+
+        let mut w = World::new(4242);
+        let mut g = World::with_kind(4242, GenKind::City);
+        let (sx, sz) = (w.spawn[0], w.spawn[2]);
+        w.ensure_around(sx, sz, 1);
+        let (cx, cz) = (g.spawn[0], g.spawn[2]);
+        g.ensure_around(cx, cz, 1);
+        let p = Player::new([sx as f32, 80.0, sz as f32]);
+        let hot = Inventory::default_hotbar();
+        let bag = Inventory::new(36);
+        let data = save::save(
+            &w,
+            &p,
+            &Extras {
+                time: 0.5,
+                hotbar: &hot.snapshot(),
+                bag: &bag.snapshot(),
+                stash: Some(&StashExtra {
+                    world: &g,
+                    pos: [cx, 70.0, cz],
+                    yaw: 1.2,
+                    pitch: -0.3,
+                    time: 0.9,
+                    hotbar: &[],
+                    bag: &[],
+                }),
+            },
+        );
+        let got = save::load(&data, 1);
+        assert!(got.ok);
+        let st = got.stash.expect("второе измерение должно сохраниться");
+        assert_eq!(st.world.gen, GenKind::City);
+        assert!((st.time - 0.9).abs() < 0.01);
+        assert_eq!(st.pos[0], cx);
+        assert_eq!(st.pos[1], 70.0);
+        assert_eq!(st.pos[2], cz);
+        assert!((st.yaw - 1.2).abs() < 0.001);
     }
 
     /// Снятие формулы обязано вернуть обычный рельеф.
